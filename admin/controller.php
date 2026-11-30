@@ -14,7 +14,6 @@ use Pterodactyl\BlueprintFramework\Extensions\cloudflaresrv\Services\CloudflareA
 use Pterodactyl\BlueprintFramework\Extensions\cloudflaresrv\Services\SrvSyncService;
 use Pterodactyl\BlueprintFramework\Libraries\ExtensionLibrary\Admin\BlueprintAdminLibrary as BlueprintExtensionLibrary;
 use Pterodactyl\Http\Controllers\Controller;
-use Pterodactyl\Http\Requests\Admin\AdminFormRequest;
 use Pterodactyl\Models\Nest;
 use Pterodactyl\Models\Node;
 use Pterodactyl\Models\Server;
@@ -74,8 +73,10 @@ class cloudflaresrvExtensionController extends Controller
         ]);
     }
 
-    public function update(AdminFormRequest $request): RedirectResponse
+    public function update(Request $request): RedirectResponse
     {
+        abort_unless((bool) $request->user()?->root_admin, 403);
+
         $action = (string) $request->input('_action', 'save_settings');
 
         return match ($action) {
@@ -88,7 +89,7 @@ class cloudflaresrvExtensionController extends Controller
         };
     }
 
-    private function handleSaveSettings(AdminFormRequest $request): RedirectResponse
+    private function handleSaveSettings(Request $request): RedirectResponse
     {
         $validated = $request->validate([
             'enabled' => ['nullable', 'boolean'],
@@ -242,14 +243,18 @@ class cloudflaresrvExtensionController extends Controller
         return $this->redirectBack()->with('success', $message);
     }
 
-    private function handleResyncRecord(AdminFormRequest $request): RedirectResponse
+    private function handleResyncRecord(Request $request): RedirectResponse
     {
         $serverId = (int) $request->input('server_id');
         $server = Server::query()->find($serverId);
         if (!$server) {
-            $this->syncService->deleteForServerId($serverId);
+            try {
+                $this->syncService->deleteForServerId($serverId);
 
-            return $this->redirectBack()->with('success', "Removed orphan SRV record for deleted server #{$serverId}.");
+                return $this->redirectBack()->with('success', "Removed orphan SRV record for deleted server #{$serverId}.");
+            } catch (Throwable $e) {
+                return $this->redirectBack()->with('error', "Failed to remove orphan SRV record for server #{$serverId}: " . $e->getMessage());
+            }
         }
 
         try {
@@ -261,7 +266,7 @@ class cloudflaresrvExtensionController extends Controller
         }
     }
 
-    private function handleDeleteRecord(AdminFormRequest $request): RedirectResponse
+    private function handleDeleteRecord(Request $request): RedirectResponse
     {
         $record = CloudflareSrvRecord::query()->find((int) $request->input('record_id'));
         if (!$record) {
