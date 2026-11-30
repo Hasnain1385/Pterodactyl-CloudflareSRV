@@ -51,6 +51,40 @@ class CloudflareApiClient
     }
 
     /**
+     * Fetch all SRV records in the zone (up to 1,000 records) for endpoint tracking and deduplication.
+     *
+     * @return array<int, array<string, mixed>>
+     */
+    public function listSrvRecords(string $apiToken, string $zoneId): array
+    {
+        $all = [];
+        $page = 1;
+
+        do {
+            $response = $this->client($apiToken)->get("/zones/{$zoneId}/dns_records", [
+                'type' => 'SRV',
+                'per_page' => 100,
+                'page' => $page,
+            ]);
+
+            $json = $response->json();
+            $records = $this->unwrap($json, $response->status(), 'Failed to list Cloudflare SRV records');
+            if (is_array($records)) {
+                foreach ($records as $record) {
+                    if (is_array($record)) {
+                        $all[] = $record;
+                    }
+                }
+            }
+
+            $totalPages = (int) ($json['result_info']['total_pages'] ?? 1);
+            $page++;
+        } while ($page <= $totalPages && $page <= 10);
+
+        return $all;
+    }
+
+    /**
      * Fetch all matching SRV records for an exact FQDN.
      *
      * @return array<int, array<string, mixed>>

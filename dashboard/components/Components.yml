@@ -1,13 +1,32 @@
 Navigation:
+  NavigationBar:
+    BeforeNavigation: ''
+    AdditionalItems: ''
+    AfterNavigation: ''
+  SubNavigation:
+    BeforeSubNavigation: ''
+    AdditionalServerItems: ''
+    AdditionalAccountItems: ''
+    AfterSubNavigation: ''
   Routes:
     - { Name: 'Join Domain', Path: '/domain', Type: 'server', Component: 'Server/DomainRoutePage', AdminOnly: 'false' }
 
 Dashboard:
+  Global:
+    BeforeSection: ''
+    AfterSection: ''
   Serverlist:
     BeforeContent: 'Dashboard/ServerListAddressPatcher'
+    AfterContent: ''
 
 Server:
   Terminal:
+    BeforeContent: ''
+    AdditionalPowerButtons: ''
     BeforeInformation: 'Server/TerminalJoinAddress'
+    AfterInformation: ''
+    CommandRow: ''
+    AfterContent: ''
   Network:
     BeforeContent: 'Server/NetworkSrvManager'
+    AfterContent: ''

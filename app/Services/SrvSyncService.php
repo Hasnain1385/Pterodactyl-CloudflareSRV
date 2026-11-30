@@ -16,6 +16,9 @@ use Throwable;
 
 class SrvSyncService
 {
+    /** @var array<string, array<int, array<string, mixed>>> */
+    private array $zoneSrvCache = [];
+
     public function __construct(
         private CloudflareApiClient $cloudflare,
     ) {
@@ -41,6 +44,8 @@ class SrvSyncService
         if (!$setting->isConfigured()) {
             return $summary;
         }
+
+        $this->zoneSrvCache = [];
 
         // 1. Clean up records whose servers no longer exist.
         $orphans = CloudflareSrvRecord::query()
@@ -319,6 +324,7 @@ class SrvSyncService
         if (!empty($record->cf_record_id) && !empty($apiToken) && !empty($setting->zone_id)) {
             try {
                 $this->cloudflare->deleteRecord($apiToken, (string) $setting->zone_id, $record->cf_record_id);
+                $this->invalidateZoneCache((string) $setting->zone_id);
             } catch (Throwable $e) {
                 $record->update(['last_error' => $e->getMessage()]);
                 throw $e;
@@ -517,27 +523,49 @@ class SrvSyncService
                     if ($verifyWithCloudflare && $remote !== null && $this->remoteMatches($remote, $fqdn, $target, $port, $priority, $weight)) {
                         $action = 'unchanged';
                     } else {
-                        $updated = $this->cloudflare->updateSrvRecord(
-                            $apiToken,
-                            $zoneId,
-                            $cfRecordId,
-                            $service,
-                            $protocol,
-                            $joinHost,
-                            $priority,
-                            $weight,
-                            $port,
-                            $target,
-                            $ttl
-                        );
+                        try {
+                            $updated = $this->cloudflare->updateSrvRecord(
+                                $apiToken,
+                                $zoneId,
+                                $cfRecordId,
+                                $service,
+                                $protocol,
+                                $joinHost,
+                                $priority,
+                                $weight,
+                                $port,
+                                $target,
+                                $ttl
+                            );
 
-                        if ($updated === null) {
-                            [$adopted, $adoptedAction] = $this->createOrAdoptRecord($apiToken, $zoneId, $service, $protocol, $joinHost, $fqdn, $priority, $weight, $port, $target, $ttl, $server->id, $adoptUnmanaged);
+                            if ($updated === null) {
+                                [$adopted, $adoptedAction] = $this->createOrAdoptRecord($apiToken, $zoneId, $service, $protocol, $joinHost, $fqdn, $priority, $weight, $port, $target, $ttl, $server->id, $adoptUnmanaged);
+                                $cfRecordId = (string) ($adopted['id'] ?? '');
+                                $action = $adoptedAction;
+                            } else {
+                                $cfRecordId = (string) ($updated['id'] ?? $cfRecordId);
+                                $action = 'updated';
+                            }
+                            $this->invalidateZoneCache($zoneId);
+                        } catch (Throwable $updateErr) {
+                            if (!$this->isIdenticalRecordError($updateErr)) {
+                                throw $updateErr;
+                            }
+
+                            // Duplicate already exists in Cloudflare (code 81058): adopt canonical match & remove duplicate.
+                            $staleId = $cfRecordId;
+                            $this->invalidateZoneCache($zoneId);
+                            [$adopted, $adoptedAction] = $this->createOrAdoptRecord($apiToken, $zoneId, $service, $protocol, $joinHost, $fqdn, $priority, $weight, $port, $target, $ttl, $server->id, true);
                             $cfRecordId = (string) ($adopted['id'] ?? '');
-                            $action = $adoptedAction;
-                        } else {
-                            $cfRecordId = (string) ($updated['id'] ?? $cfRecordId);
-                            $action = 'updated';
+                            $action = $adoptedAction === 'unchanged' ? 'updated' : $adoptedAction;
+
+                            if ($staleId !== '' && $cfRecordId !== '' && $staleId !== $cfRecordId) {
+                                try {
+                                    $this->cloudflare->deleteRecord($apiToken, $zoneId, $staleId);
+                                } catch (Throwable) {
+                                    // Best-effort cleanup of duplicate record.
+                                }
+                            }
                         }
                     }
                 }
@@ -545,6 +573,11 @@ class SrvSyncService
                 [$created, $createdAction] = $this->createOrAdoptRecord($apiToken, $zoneId, $service, $protocol, $joinHost, $fqdn, $priority, $weight, $port, $target, $ttl, $server->id, $adoptUnmanaged);
                 $cfRecordId = (string) ($created['id'] ?? '');
                 $action = $createdAction;
+                $this->invalidateZoneCache($zoneId);
+            }
+
+            if ($cfRecordId !== '') {
+                $this->cleanupDuplicateEndpointRecords($apiToken, $zoneId, $service, $protocol, $target, $port, $cfRecordId, $server->id);
             }
 
             CloudflareSrvRecord::query()->updateOrCreate(
@@ -696,6 +729,28 @@ class SrvSyncService
             return [$updated ?? $targetRecord, 'updated'];
         }
 
+        // Track by target + port: reuse an existing SRV record pointing to this server's allocation
+        // so we never create multiple SRV records for the same server.
+        $endpointMatches = $this->findUnclaimedEndpointRecords($apiToken, $zoneId, $service, $protocol, $target, $port, $serverId);
+        if (!empty($endpointMatches)) {
+            $primaryMatch = $endpointMatches[0];
+            $updated = $this->cloudflare->updateSrvRecord(
+                $apiToken,
+                $zoneId,
+                (string) $primaryMatch['id'],
+                $service,
+                $protocol,
+                $joinHost,
+                $priority,
+                $weight,
+                $port,
+                $target,
+                $ttl
+            );
+
+            return [$updated ?? $primaryMatch, 'updated'];
+        }
+
         $created = $this->cloudflare->createSrvRecord(
             $apiToken,
             $zoneId,
@@ -710,6 +765,112 @@ class SrvSyncService
         );
 
         return [$created, 'created'];
+    }
+
+    /**
+     * Find any unclaimed SRV records in the zone pointing to the exact same (service, protocol, target, port).
+     *
+     * @return array<int, array<string, mixed>>
+     */
+    private function findUnclaimedEndpointRecords(
+        string $apiToken,
+        string $zoneId,
+        string $service,
+        string $protocol,
+        string $target,
+        int $port,
+        int $serverId
+    ): array {
+        $matches = [];
+        foreach ($this->getZoneSrvRecords($apiToken, $zoneId) as $record) {
+            $cfId = (string) ($record['id'] ?? '');
+            if ($cfId === '') {
+                continue;
+            }
+
+            $data = is_array($record['data'] ?? null) ? $record['data'] : [];
+            $recTarget = strtolower(rtrim((string) ($data['target'] ?? ''), '.'));
+            $recPort = (int) ($data['port'] ?? 0);
+            $recService = strtolower((string) ($data['service'] ?? ''));
+            $recProto = strtolower((string) ($data['proto'] ?? ''));
+
+            if (
+                $recTarget !== strtolower($target)
+                || $recPort !== $port
+                || $recService !== strtolower($service)
+                || $recProto !== strtolower($protocol)
+            ) {
+                continue;
+            }
+
+            $claimedByOther = CloudflareSrvRecord::query()
+                ->where('cf_record_id', $cfId)
+                ->where('server_id', '!=', $serverId)
+                ->exists();
+
+            if (!$claimedByOther) {
+                $matches[] = $record;
+            }
+        }
+
+        return $matches;
+    }
+
+    private function cleanupDuplicateEndpointRecords(
+        string $apiToken,
+        string $zoneId,
+        string $service,
+        string $protocol,
+        string $target,
+        int $port,
+        string $keepRecordId,
+        int $serverId
+    ): void {
+        $duplicates = $this->findUnclaimedEndpointRecords($apiToken, $zoneId, $service, $protocol, $target, $port, $serverId);
+        foreach ($duplicates as $dup) {
+            $dupId = (string) ($dup['id'] ?? '');
+            if ($dupId === '' || $dupId === $keepRecordId) {
+                continue;
+            }
+
+            try {
+                $this->cloudflare->deleteRecord($apiToken, $zoneId, $dupId);
+                $this->invalidateZoneCache($zoneId);
+            } catch (Throwable) {
+                // Best-effort cleanup of redundant duplicate SRV record.
+            }
+        }
+    }
+
+    /**
+     * @return array<int, array<string, mixed>>
+     */
+    private function getZoneSrvRecords(string $apiToken, string $zoneId): array
+    {
+        if (!isset($this->zoneSrvCache[$zoneId])) {
+            try {
+                $this->zoneSrvCache[$zoneId] = $this->cloudflare->listSrvRecords($apiToken, $zoneId);
+            } catch (Throwable) {
+                $this->zoneSrvCache[$zoneId] = [];
+            }
+        }
+
+        return $this->zoneSrvCache[$zoneId];
+    }
+
+    private function invalidateZoneCache(string $zoneId): void
+    {
+        unset($this->zoneSrvCache[$zoneId]);
+    }
+
+    private function isIdenticalRecordError(Throwable $e): bool
+    {
+        $msg = strtolower($e->getMessage());
+
+        return str_contains($msg, '81058')
+            || str_contains($msg, '81057')
+            || str_contains($msg, 'identical record')
+            || str_contains($msg, 'already exists');
     }
 
     private function remoteMatchesEndpoint(array $remote, string $fqdn, string $target, int $port): bool

@@ -1,8 +1,2 @@
-- Signature: 'sync'
-  Description: 'Reconcile Cloudflare SRV records for all deployed servers and clean up deleted servers'
-  Path: 'sync.php'
-  Interval: 'everyMinute'
-- Signature: 'update'
-  Description: 'Check and apply in-place updates for Cloudflare SRV from GitHub'
-  Path: 'update.php'
-  Interval: 'daily'
+- { Signature: 'sync', Description: 'Reconcile Cloudflare SRV records for all deployed servers and clean up deleted servers', Path: 'sync.php', Interval: 'everyMinute' }
+- { Signature: 'update', Description: 'Check and apply in-place updates for Cloudflare SRV from GitHub', Path: 'update.php', Interval: 'daily' }

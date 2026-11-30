@@ -21,6 +21,7 @@ const NetworkSrvManager: React.FC<NetworkSrvManagerProps> = ({
     const [loading, setLoading] = useState<boolean>(true);
     const [saving, setSaving] = useState<boolean>(false);
     const [copied, setCopied] = useState<boolean>(false);
+    const [copiedFallback, setCopiedFallback] = useState<boolean>(false);
     const [subdomain, setSubdomain] = useState<string>('');
     const [error, setError] = useState<string | null>(null);
     const [success, setSuccess] = useState<string | null>(null);
@@ -124,7 +125,7 @@ const NetworkSrvManager: React.FC<NetworkSrvManagerProps> = ({
     }
 
     if (!data || !data.configured || !data.eligible) {
-        if (!showEmptyState) return null;
+        if (!showEmptyState && !error) return null;
         return (
             <div className={'cfsrv-card cfsrv-card--network'} data-cfsrv-root={'network'}>
                 <div className={'cfsrv-header'}>
@@ -132,7 +133,7 @@ const NetworkSrvManager: React.FC<NetworkSrvManagerProps> = ({
                         <FontAwesomeIcon icon={faGlobe} />
                         <span>Join Domain (Cloudflare SRV)</span>
                     </div>
-                    <span className={'cfsrv-badge cfsrv-badge--warn'}>Unavailable</span>
+                    <span className={'cfsrv-badge cfsrv-badge--warn'}>{error ? 'API Error' : 'Unavailable'}</span>
                 </div>
                 <p style={{ margin: 0, fontSize: '0.85rem', color: '#9ca3af' }}>
                     {error ||
@@ -154,6 +155,16 @@ const NetworkSrvManager: React.FC<NetworkSrvManagerProps> = ({
         if (ok) {
             setCopied(true);
             window.setTimeout(() => setCopied(false), 1600);
+        }
+    };
+
+    const handleCopyFallback = async (e?: React.MouseEvent) => {
+        if (e) e.stopPropagation();
+        if (!data.fallback_address) return;
+        const ok = await copyToClipboard(data.fallback_address);
+        if (ok) {
+            setCopiedFallback(true);
+            window.setTimeout(() => setCopiedFallback(false), 1600);
         }
     };
 
@@ -208,7 +219,7 @@ const NetworkSrvManager: React.FC<NetworkSrvManagerProps> = ({
                 <div className={'cfsrv-header'}>
                     <div className={'cfsrv-title'}>
                         <FontAwesomeIcon icon={faGlobe} />
-                        <span>Primary Connection Address (Cloudflare SRV)</span>
+                        <span>Primary Connection Address</span>
                     </div>
                     <div style={{ display: 'flex', gap: '0.4rem', alignItems: 'center' }}>
                         <span className={'cfsrv-badge cfsrv-badge--primary'}>Primary</span>
@@ -240,27 +251,32 @@ const NetworkSrvManager: React.FC<NetworkSrvManagerProps> = ({
                 )}
 
                 <div className={'cfsrv-submeta'}>
-                    <span>
-                        {data.fallback_address ? (
-                            <>
-                                Fallback Secondary: <code>{data.fallback_address}</code>
-                            </>
-                        ) : (
-                            'No fallback allocation'
-                        )}
-                    </span>
-                    {data.srv_fqdn && data.target && data.port && (
-                        <span>
-                            SRV: <code>{data.srv_fqdn}</code> &rarr;{' '}
-                            <code>
-                                0 0 {data.port} {data.target}
-                            </code>
-                        </span>
+                    {data.fallback_address ? (
+                        <button
+                            type={'button'}
+                            className={'cfsrv-copy-inline'}
+                            onClick={handleCopyFallback}
+                            title={`Click to copy fallback: ${data.fallback_address}`}
+                        >
+                            <span>
+                                Fallback Address: <code>{data.fallback_address}</code>
+                            </span>
+                            <FontAwesomeIcon
+                                icon={copiedFallback ? faCheck : faCopy}
+                                className={copiedFallback ? 'text-green-400' : 'text-neutral-400'}
+                                style={{ flexShrink: 0 }}
+                            />
+                            {copiedFallback && <span style={{ color: '#34d399', fontWeight: 600 }}>Copied!</span>}
+                        </button>
+                    ) : (
+                        <span>No fallback allocation</span>
                     )}
                 </div>
 
-                {data.last_error && (
-                    <div className={'cfsrv-alert cfsrv-alert--error'}>DNS Sync Error: {data.last_error}</div>
+                {!data.synced && (
+                    <div className={'cfsrv-alert cfsrv-alert--error'}>
+                        Your custom domain is currently syncing. Use the fallback address in the meantime.
+                    </div>
                 )}
 
                 {data.can_edit && (
@@ -311,20 +327,44 @@ const NetworkSrvManager: React.FC<NetworkSrvManagerProps> = ({
 
             {!embeddedInRoute && data.join_address && (
                 <>
-                    <div className={'cfsrv-secondary-heading'}>Primary Allocation (Cloudflare SRV)</div>
-                    <div className={'cfsrv-alloc-row'} onClick={handleCopy} role={'button'} tabIndex={0}>
-                        <div className={'cfsrv-alloc-col'}>
-                            <span className={'cfsrv-alloc-label'}>Join Hostname</span>
-                            <code className={'cfsrv-alloc-value'}>{data.join_address}</code>
-                        </div>
+                    <div className={'cfsrv-secondary-heading'}>Primary Allocation</div>
+                    <div className={'cfsrv-alloc-row'}>
+                        <button
+                            type={'button'}
+                            className={'cfsrv-alloc-col cfsrv-alloc-btn'}
+                            onClick={handleCopy}
+                            title={`Click to copy join address: ${data.join_address}`}
+                        >
+                            <span className={'cfsrv-alloc-label'}>Join Address</span>
+                            <span className={'cfsrv-alloc-value-row'}>
+                                <code className={'cfsrv-alloc-value'}>{data.join_address}</code>
+                                <FontAwesomeIcon
+                                    icon={copied ? faCheck : faCopy}
+                                    className={copied ? 'text-green-400' : 'text-neutral-400'}
+                                />
+                            </span>
+                        </button>
                         <div className={'cfsrv-alloc-col'}>
                             <span className={'cfsrv-alloc-label'}>Port</span>
-                            <code className={'cfsrv-alloc-value'}>SRV ({data.port ?? 'Auto'})</code>
+                            <code className={'cfsrv-alloc-value'}>Default (SRV)</code>
                         </div>
-                        <div className={'cfsrv-alloc-col'}>
-                            <span className={'cfsrv-alloc-label'}>Target Host</span>
-                            <code className={'cfsrv-alloc-value'}>{data.target || '-'}</code>
-                        </div>
+                        {data.fallback_address && (
+                            <button
+                                type={'button'}
+                                className={'cfsrv-alloc-col cfsrv-alloc-btn'}
+                                onClick={handleCopyFallback}
+                                title={`Click to copy fallback address: ${data.fallback_address}`}
+                            >
+                                <span className={'cfsrv-alloc-label'}>Fallback Address</span>
+                                <span className={'cfsrv-alloc-value-row'}>
+                                    <code className={'cfsrv-alloc-value'}>{data.fallback_address}</code>
+                                    <FontAwesomeIcon
+                                        icon={copiedFallback ? faCheck : faCopy}
+                                        className={copiedFallback ? 'text-green-400' : 'text-neutral-400'}
+                                    />
+                                </span>
+                            </button>
+                        )}
                         <div className={'cfsrv-alloc-actions'}>
                             <span className={'cfsrv-badge cfsrv-badge--primary'}>Primary</span>
                         </div>

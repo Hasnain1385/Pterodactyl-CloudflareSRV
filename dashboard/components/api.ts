@@ -7,16 +7,11 @@ export interface SrvStatusResponse {
     join_address: string | null;
     subdomain: string | null;
     domain: string | null;
-    service: string | null;
-    protocol: string | null;
-    srv_fqdn: string | null;
-    target: string | null;
     port: number | null;
     fallback_address: string;
     raw_addresses: string[];
     is_custom: boolean;
     synced: boolean;
-    last_error: string | null;
     last_synced_at: string | null;
     min_length: number;
     max_length: number;

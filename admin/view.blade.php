@@ -706,23 +706,11 @@
 </style>
 
 <div class="cfsrv-admin">
-    {{-- Top Command Hero --}}
+    {{-- Top Control Bar --}}
     <div class="cfsrv-hero">
         <div class="cfsrv-hero-brand">
-            <div class="cfsrv-hero-logo" aria-hidden="true">
-                <svg width="34" height="34" viewBox="0 0 128 128" fill="none">
-                    <path d="M90.5 76H39.5C31.5 76 25 69.6 25 61.7c0-6.9 4.9-12.7 11.4-14.1C38.6 37.5 47.7 30 58.6 30c11.8 0 21.5 8.8 22.8 20.1 1.4-.4 2.9-.6 4.4-.6 8.4 0 15.2 6.8 15.2 15.1 0 6.3-4.7 11.4-10.5 11.4z" fill="#f97316"/>
-                    <path d="M51 54h26M51 54l5-5m-5 5l5 5" stroke="#fff7ed" stroke-width="5" stroke-linecap="round" stroke-linejoin="round" opacity="0.9"/>
-                    <path d="M40 96h48M64 76v20" stroke="#38bdf8" stroke-width="7" stroke-linecap="round"/>
-                    <circle cx="40" cy="96" r="6.5" fill="#38bdf8"/>
-                    <circle cx="64" cy="96" r="7.5" fill="#f8fafc" stroke="#38bdf8" stroke-width="3.5"/>
-                    <circle cx="88" cy="96" r="6.5" fill="#38bdf8"/>
-                </svg>
-            </div>
             <div>
-                <h2 class="cfsrv-hero-title">
-                    <span>Cloudflare SRV</span>
-                    <span class="cfsrv-pill cfsrv-pill--blue">v{{ $installedVersion }}</span>
+                <div style="display:flex; align-items:center; gap:10px; flex-wrap:wrap;">
                     @if ($setting->isConfigured())
                         <span class="cfsrv-pill cfsrv-pill--ok"><span class="cfsrv-dot"></span> Active &amp; Ready</span>
                     @elseif ($setting->enabled)
@@ -730,13 +718,16 @@
                     @else
                         <span class="cfsrv-pill cfsrv-pill--muted"><span class="cfsrv-dot"></span> Disabled</span>
                     @endif
-                </h2>
-                <p class="cfsrv-hero-sub">
-                    Automated DNS SRV provisioning &amp; custom client join domains &middot; Developed by
-                    <a href="https://github.com/Hasnain1385" target="_blank" rel="noopener noreferrer" style="color:#fdba74; font-weight:600; text-decoration:none;">
-                        Nain Digital Service
-                    </a>
-                </p>
+                    <span style="font-size: 13px; color: #cbd5e1; font-weight: 500;">
+                        @if ($setting->isConfigured())
+                            Syncing SRV records under <code>*.{{ $setting->base_domain }}</code>
+                        @elseif ($setting->enabled)
+                            Add your Cloudflare API Token, Zone ID, and Base Domain below
+                        @else
+                            Enable automatic SRV management in API &amp; DNS Configuration
+                        @endif
+                    </span>
+                </div>
             </div>
         </div>
 
@@ -1486,15 +1477,7 @@
     </div>
 
     {{-- Clean Developer Attribution Footer --}}
-    <div style="margin-top: 22px; padding: 14px 18px; border-radius: 12px; background: rgba(15, 23, 42, 0.55); border: 1px solid rgba(148, 163, 184, 0.14); display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 10px; font-size: 12.5px; color: #94a3b8;">
-        <div style="display:flex; align-items:center; gap:10px;">
-            <svg width="20" height="20" viewBox="0 0 128 128" fill="none" aria-hidden="true">
-                <rect x="2" y="2" width="124" height="124" rx="28" fill="#0f172a" stroke="#fb923c" stroke-opacity="0.5" stroke-width="4"/>
-                <path d="M90.5 76H39.5C31.5 76 25 69.6 25 61.7c0-6.9 4.9-12.7 11.4-14.1C38.6 37.5 47.7 30 58.6 30c11.8 0 21.5 8.8 22.8 20.1 1.4-.4 2.9-.6 4.4-.6 8.4 0 15.2 6.8 15.2 15.1 0 6.3-4.7 11.4-10.5 11.4z" fill="#f97316"/>
-                <path d="M40 96h48M64 76v20" stroke="#38bdf8" stroke-width="6" stroke-linecap="round"/>
-            </svg>
-            <span><strong style="color:#e2e8f0;">Cloudflare SRV</strong> &middot; v{{ $installedVersion }}</span>
-        </div>
+    <div style="margin-top: 20px; padding: 12px 18px; border-radius: 10px; background: rgba(15, 23, 42, 0.45); border: 1px solid rgba(148, 163, 184, 0.14); display: flex; align-items: center; justify-content: flex-end; font-size: 12.5px; color: #94a3b8;">
         <div>
             Developed by
             <a href="https://github.com/Hasnain1385" target="_blank" rel="noopener noreferrer" style="color:#fdba74; font-weight:600; text-decoration:none;">

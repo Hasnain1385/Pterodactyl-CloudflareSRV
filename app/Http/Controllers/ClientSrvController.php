@@ -72,7 +72,7 @@ class ClientSrvController extends Controller
         ]);
     }
 
-    public function show(Request $request, string $server): JsonResponse
+    public function show(Request $request, Server|string $server): JsonResponse
     {
         [$serverModel, $canEdit] = $this->resolveAuthorizedServer($request, $server, false);
         $setting = CloudflareSrvSetting::current();
@@ -94,7 +94,7 @@ class ClientSrvController extends Controller
         return response()->json($this->serializePayload($serverModel, $setting, $record, $eligible, $canEdit));
     }
 
-    public function update(Request $request, string $server): JsonResponse
+    public function update(Request $request, Server|string $server): JsonResponse
     {
         [$serverModel, $canEdit] = $this->resolveAuthorizedServer($request, $server, true);
 
@@ -119,7 +119,7 @@ class ClientSrvController extends Controller
         return response()->json($this->serializePayload($serverModel, $setting, $record, true, $canEdit));
     }
 
-    public function reset(Request $request, string $server): JsonResponse
+    public function reset(Request $request, Server|string $server): JsonResponse
     {
         [$serverModel, $canEdit] = $this->resolveAuthorizedServer($request, $server, true);
 
@@ -143,18 +143,22 @@ class ClientSrvController extends Controller
     /**
      * @return array{0: Server, 1: bool}
      */
-    private function resolveAuthorizedServer(Request $request, string $identifier, bool $requireEditPermission): array
+    private function resolveAuthorizedServer(Request $request, Server|string $identifier, bool $requireEditPermission): array
     {
         $user = $request->user();
         if (!$user) {
             abort(401, 'Unauthenticated.');
         }
 
-        $server = Server::query()
-            ->with(['allocation', 'node', 'egg.nest'])
-            ->where('uuidShort', $identifier)
-            ->orWhere('uuid', $identifier)
-            ->first();
+        if ($identifier instanceof Server) {
+            $server = $identifier->loadMissing(['allocation', 'node', 'egg.nest']);
+        } else {
+            $server = Server::query()
+                ->with(['allocation', 'node', 'egg.nest'])
+                ->where('uuidShort', $identifier)
+                ->orWhere('uuid', $identifier)
+                ->first();
+        }
 
         if (!$server) {
             abort(404, 'Server not found.');
@@ -199,16 +203,11 @@ class ClientSrvController extends Controller
             'join_address' => $record?->join_address,
             'subdomain' => $record?->subdomain,
             'domain' => $record?->domain ?? $setting->base_domain,
-            'service' => $record?->service ?? $setting->default_service,
-            'protocol' => $record?->protocol ?? $setting->default_protocol,
-            'srv_fqdn' => $record?->fqdn,
-            'target' => $record?->target,
             'port' => $record?->port ?? ($fallbackPort > 0 ? $fallbackPort : null),
             'fallback_address' => $fallbackAddress,
             'raw_addresses' => $this->collectRawAddresses($server),
             'is_custom' => (bool) ($record?->is_custom ?? false),
             'synced' => (bool) ($record && !empty($record->cf_record_id) && empty($record->last_error)),
-            'last_error' => $record?->last_error,
             'last_synced_at' => $record?->last_synced_at?->toIso8601String(),
             'min_length' => (int) $setting->min_subdomain_length,
             'max_length' => (int) $setting->max_subdomain_length,

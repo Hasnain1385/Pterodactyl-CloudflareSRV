@@ -1,10 +1,10 @@
 info:
   name: 'Cloudflare SRV'
   identifier: 'cloudflaresrv'
-  description: 'Automatically creates, updates, and removes Cloudflare SRV DNS records for Pterodactyl servers with customizable clean join addresses in the Console and Network tabs.'
+  description: 'Automated Cloudflare DNS SRV provisioning for Pterodactyl servers with native Console/Network address injection, custom client join domains, and in-place GitHub updates.'
   flags: ''
   version: '1.0.0'
-  target: 'beta-2026-08'
+  target: 'beta-2026-05'
   author: 'Nain Digital Service'
   icon: 'icon.svg'
   website: ''

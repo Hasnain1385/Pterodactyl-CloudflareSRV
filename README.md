@@ -18,6 +18,8 @@
 
 **Cloudflare SRV** (`cloudflaresrv`) eliminates raw IP and port sharing for your game servers. Whenever a server is deployed, modified, or deleted in Pterodactyl, the extension automatically manages its Cloudflare `SRV` record and surfaces a clean, portless join domain (`my-smp.yourdomain.com`) across the entire client dashboard.
 
+> **Repository Description:** Automated Cloudflare DNS SRV provisioning for Pterodactyl Blueprint with native panel address injection, custom client join domains, and in-place GitHub auto-updates.
+
 ## Key Features
 
 - **Encrypted Cloudflare Integration**
