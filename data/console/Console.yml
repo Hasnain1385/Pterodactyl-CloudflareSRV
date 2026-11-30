@@ -1,0 +1,4 @@
+- Signature: 'sync'
+  Description: 'Reconcile Cloudflare SRV records for all deployed servers and clean up deleted servers'
+  Path: 'sync.php'
+  Interval: 'everyMinute'

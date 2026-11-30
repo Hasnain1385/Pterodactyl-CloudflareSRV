@@ -1,0 +1,6 @@
+Dashboard:
+  Server:
+    Terminal:
+      BeforeInformation: 'Server/TerminalJoinAddress'
+    Network:
+      BeforeContent: 'Server/NetworkSrvManager'

@@ -1,0 +1,30 @@
+info:
+  name: 'Cloudflare SRV'
+  identifier: 'cloudflaresrv'
+  description: 'Automatically creates, updates, and removes Cloudflare SRV DNS records for Pterodactyl servers with customizable clean join addresses in the Console and Network tabs.'
+  flags: ''
+  version: '1.0.0'
+  target: 'beta-2026-08'
+  author: 'SastaHost'
+  icon: ''
+  website: 'https://github.com/SastaHost-Plugins/Pterodactyl-CloudflareSRV'
+
+admin:
+  view: 'admin/view.blade.php'
+  controller: 'admin/controller.php'
+
+dashboard:
+  css: 'dashboard/dashboard.css'
+  components: 'dashboard/components'
+
+database:
+  migrations: 'database/migrations'
+
+requests:
+  app: 'app'
+  routers:
+    client: 'routers/client.php'
+
+data:
+  directory: 'data'
+  console: 'data/console'
