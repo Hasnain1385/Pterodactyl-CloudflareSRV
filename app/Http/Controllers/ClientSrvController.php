@@ -20,6 +20,58 @@ class ClientSrvController extends Controller
     ) {
     }
 
+    public function index(Request $request): JsonResponse
+    {
+        $user = $request->user();
+        if (!$user) {
+            abort(401, 'Unauthenticated.');
+        }
+
+        $setting = CloudflareSrvSetting::current();
+        if (!$setting->isConfigured()) {
+            return response()->json([
+                'configured' => false,
+                'servers' => (object) [],
+            ]);
+        }
+
+        $recordsQuery = CloudflareSrvRecord::query()
+            ->with(['server.allocation', 'server.node'])
+            ->whereHas('server', function ($q) use ($user) {
+                if (!$user->root_admin) {
+                    $q->where(function ($sq) use ($user) {
+                        $sq->where('owner_id', $user->id)
+                            ->orWhereHas('subusers', fn ($sub) => $sub->where('user_id', $user->id));
+                    });
+                }
+            });
+
+        $map = [];
+        foreach ($recordsQuery->get() as $record) {
+            $server = $record->server;
+            if (!$server) {
+                continue;
+            }
+
+            $entry = [
+                'join_address' => $record->join_address,
+                'raw_addresses' => $this->collectRawAddresses($server),
+            ];
+
+            if (!empty($server->uuidShort)) {
+                $map[$server->uuidShort] = $entry;
+            }
+            if (!empty($server->uuid)) {
+                $map[$server->uuid] = $entry;
+            }
+        }
+
+        return response()->json([
+            'configured' => true,
+            'servers' => empty($map) ? (object) [] : $map,
+        ]);
+    }
+
     public function show(Request $request, string $server): JsonResponse
     {
         [$serverModel, $canEdit] = $this->resolveAuthorizedServer($request, $server, false);
@@ -136,7 +188,7 @@ class ClientSrvController extends Controller
         bool $canEdit
     ): array {
         $allocation = $server->allocation;
-        $fallbackHost = $allocation?->ip_alias ?: ($server->node?->fqdn ?: ($allocation?->ip ?? ''));
+        $fallbackHost = $allocation?->ip_alias ?: ($allocation?->ip ?: ($server->node?->fqdn ?: ''));
         $fallbackPort = (int) ($allocation?->port ?? 0);
         $fallbackAddress = ($fallbackHost !== '' && $fallbackPort > 0) ? "{$fallbackHost}:{$fallbackPort}" : '';
 
@@ -153,6 +205,7 @@ class ClientSrvController extends Controller
             'target' => $record?->target,
             'port' => $record?->port ?? ($fallbackPort > 0 ? $fallbackPort : null),
             'fallback_address' => $fallbackAddress,
+            'raw_addresses' => $this->collectRawAddresses($server),
             'is_custom' => (bool) ($record?->is_custom ?? false),
             'synced' => (bool) ($record && !empty($record->cf_record_id) && empty($record->last_error)),
             'last_error' => $record?->last_error,
@@ -160,5 +213,32 @@ class ClientSrvController extends Controller
             'min_length' => (int) $setting->min_subdomain_length,
             'max_length' => (int) $setting->max_subdomain_length,
         ];
+    }
+
+    /**
+     * Collect all host:port representations Pterodactyl's frontend might render for the primary allocation.
+     *
+     * @return string[]
+     */
+    private function collectRawAddresses(Server $server): array
+    {
+        $allocation = $server->allocation;
+        $port = (int) ($allocation?->port ?? 0);
+        if (!$allocation || $port <= 0) {
+            return [];
+        }
+
+        $hosts = array_filter([
+            $allocation->ip_alias,
+            $allocation->ip,
+            $server->node?->fqdn,
+        ], static fn (?string $value): bool => is_string($value) && trim($value) !== '');
+
+        $addresses = [];
+        foreach (array_unique($hosts) as $host) {
+            $addresses[] = trim($host) . ':' . $port;
+        }
+
+        return $addresses;
     }
 }

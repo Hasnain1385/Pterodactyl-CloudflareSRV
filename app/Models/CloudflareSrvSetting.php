@@ -32,9 +32,14 @@ class CloudflareSrvSetting extends Model
         'auto_mode',
         'sync_on_rename',
         'remove_on_suspend',
+        'adopt_unmanaged',
         'min_subdomain_length',
         'max_subdomain_length',
         'reserved_subdomains',
+        'github_repo',
+        'auto_update',
+        'last_known_version',
+        'last_update_check_at',
     ];
 
     protected $casts = [
@@ -44,8 +49,11 @@ class CloudflareSrvSetting extends Model
         'ttl' => 'integer',
         'sync_on_rename' => 'boolean',
         'remove_on_suspend' => 'boolean',
+        'adopt_unmanaged' => 'boolean',
         'min_subdomain_length' => 'integer',
         'max_subdomain_length' => 'integer',
+        'auto_update' => 'boolean',
+        'last_update_check_at' => 'datetime',
     ];
 
     /**
@@ -69,9 +77,12 @@ class CloudflareSrvSetting extends Model
             'auto_mode' => self::AUTO_MODE_ENABLED_EGGS,
             'sync_on_rename' => false,
             'remove_on_suspend' => false,
+            'adopt_unmanaged' => false,
             'min_subdomain_length' => 3,
             'max_subdomain_length' => 32,
             'reserved_subdomains' => 'www,mail,webmail,smtp,imap,pop,ns1,ns2,dns,panel,play,node,onboard,api,admin,ftp,sftp,ssh,cdn,proxy,localhost,status,billing',
+            'github_repo' => 'Hasnain1385/Pterodactyl-CloudflareSRV',
+            'auto_update' => false,
         ]);
     }
 

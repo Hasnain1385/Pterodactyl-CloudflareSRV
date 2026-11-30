@@ -9,6 +9,7 @@ use Pterodactyl\BlueprintFramework\Extensions\cloudflaresrv\Observers\NodeObserv
 use Pterodactyl\BlueprintFramework\Extensions\cloudflaresrv\Observers\ServerObserver;
 use Pterodactyl\BlueprintFramework\Extensions\cloudflaresrv\Services\CloudflareApiClient;
 use Pterodactyl\BlueprintFramework\Extensions\cloudflaresrv\Services\SrvSyncService;
+use Pterodactyl\BlueprintFramework\Extensions\cloudflaresrv\Services\UpdateService;
 use Pterodactyl\Models\Allocation;
 use Pterodactyl\Models\Node;
 use Pterodactyl\Models\Server;
@@ -20,6 +21,7 @@ class CloudflareSrvServiceProvider extends ServiceProvider
     {
         $this->app->singleton(CloudflareApiClient::class);
         $this->app->singleton(SrvSyncService::class);
+        $this->app->singleton(UpdateService::class);
     }
 
     public function boot(): void

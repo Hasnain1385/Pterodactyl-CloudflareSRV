@@ -5,9 +5,9 @@ info:
   flags: ''
   version: '1.0.0'
   target: 'beta-2026-08'
-  author: 'SastaHost'
-  icon: ''
-  website: 'https://github.com/SastaHost-Plugins/Pterodactyl-CloudflareSRV'
+  author: 'Nain Digital Service'
+  icon: 'icon.svg'
+  website: ''
 
 admin:
   view: 'admin/view.blade.php'

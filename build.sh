@@ -14,7 +14,7 @@ import zipfile
 root_dir = sys.argv[1]
 out_file = sys.argv[2]
 
-include_files = {'conf.yml', 'README.md'}
+include_files = {'conf.yml', 'README.md', 'icon.svg'}
 include_dirs = {'admin', 'app', 'dashboard', 'data', 'database', 'routers'}
 
 with zipfile.ZipFile(out_file, 'w', compression=zipfile.ZIP_DEFLATED) as zf:

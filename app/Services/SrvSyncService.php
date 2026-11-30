@@ -26,7 +26,7 @@ class SrvSyncService
      *
      * @return array{created: int, updated: int, deleted: int, unchanged: int, skipped: int, errors: string[]}
      */
-    public function reconcileAll(bool $verifyWithCloudflare = false): array
+    public function reconcileAll(bool $verifyWithCloudflare = false, bool $forceAdopt = false): array
     {
         $summary = [
             'created' => 0,
@@ -59,10 +59,10 @@ class SrvSyncService
         // 2. Sync all existing servers in chunks.
         Server::query()
             ->with(['allocation', 'node', 'egg.nest'])
-            ->chunkById(50, function ($servers) use (&$summary, $verifyWithCloudflare) {
+            ->chunkById(50, function ($servers) use (&$summary, $verifyWithCloudflare, $forceAdopt) {
                 foreach ($servers as $server) {
                     try {
-                        $result = $this->syncServer($server, $verifyWithCloudflare);
+                        $result = $this->syncServer($server, $verifyWithCloudflare, $forceAdopt);
                         if (isset($summary[$result])) {
                             $summary[$result]++;
                         }
@@ -80,7 +80,7 @@ class SrvSyncService
      *
      * @return 'created'|'updated'|'deleted'|'unchanged'|'skipped'
      */
-    public function syncServer(Server $server, bool $verifyWithCloudflare = false): string
+    public function syncServer(Server $server, bool $verifyWithCloudflare = false, bool $forceAdopt = false): string
     {
         $setting = CloudflareSrvSetting::current();
         if (!$setting->isConfigured()) {
@@ -128,7 +128,8 @@ class SrvSyncService
             throw new RuntimeException($message);
         }
 
-        $subdomain = $this->determineDesiredSubdomain($server, $setting, $existing, $domain, $service, $protocol);
+        $adoptUnmanaged = $forceAdopt || (bool) $setting->adopt_unmanaged;
+        $subdomain = $this->determineDesiredSubdomain($server, $setting, $existing, $domain, $service, $protocol, $target, $port, $adoptUnmanaged);
         $joinHost = "{$subdomain}.{$domain}";
         $fqdn = "{$service}.{$protocol}.{$joinHost}";
         $priority = (int) $setting->default_priority;
@@ -163,6 +164,7 @@ class SrvSyncService
             priority: $priority,
             weight: $weight,
             verifyWithCloudflare: $verifyWithCloudflare,
+            adoptUnmanaged: $adoptUnmanaged,
         );
     }
 
@@ -248,13 +250,24 @@ class SrvSyncService
         $domain = $this->normalizeDomain((string) $setting->base_domain);
         $existing = CloudflareSrvRecord::query()->where('server_id', $server->id)->first();
 
-        $subdomain = $this->generateUniqueSlugSubdomain($server, $setting, $domain, $service, $protocol);
         $target = $this->resolveTarget($server, $setting);
         $port = (int) ($server->allocation?->port ?? 0);
 
         if ($target === null || $port <= 0) {
             throw new RuntimeException('Server allocation or target hostname is missing.');
         }
+
+        $adoptUnmanaged = (bool) $setting->adopt_unmanaged;
+        $subdomain = $this->generateUniqueSlugSubdomain(
+            $server,
+            $setting,
+            $domain,
+            $service,
+            $protocol,
+            checkCloudflare: !$adoptUnmanaged,
+            target: $target,
+            port: $port
+        );
 
         $fqdn = "{$service}.{$protocol}.{$subdomain}.{$domain}";
 
@@ -273,6 +286,7 @@ class SrvSyncService
             weight: (int) $setting->default_weight,
             verifyWithCloudflare: false,
             forceCustom: false,
+            adoptUnmanaged: $adoptUnmanaged,
         );
 
         return CloudflareSrvRecord::query()->where('server_id', $server->id)->firstOrFail();
@@ -476,7 +490,8 @@ class SrvSyncService
         int $priority,
         int $weight,
         bool $verifyWithCloudflare,
-        ?bool $forceCustom = null
+        ?bool $forceCustom = null,
+        bool $adoptUnmanaged = false
     ): string {
         $apiToken = (string) $setting->getApiToken();
         $zoneId = (string) $setting->zone_id;
@@ -517,9 +532,9 @@ class SrvSyncService
                         );
 
                         if ($updated === null) {
-                            $created = $this->createOrAdoptRecord($apiToken, $zoneId, $service, $protocol, $joinHost, $fqdn, $priority, $weight, $port, $target, $ttl, $server->id);
-                            $cfRecordId = (string) ($created['id'] ?? '');
-                            $action = 'created';
+                            [$adopted, $adoptedAction] = $this->createOrAdoptRecord($apiToken, $zoneId, $service, $protocol, $joinHost, $fqdn, $priority, $weight, $port, $target, $ttl, $server->id, $adoptUnmanaged);
+                            $cfRecordId = (string) ($adopted['id'] ?? '');
+                            $action = $adoptedAction;
                         } else {
                             $cfRecordId = (string) ($updated['id'] ?? $cfRecordId);
                             $action = 'updated';
@@ -527,9 +542,9 @@ class SrvSyncService
                     }
                 }
             } else {
-                $created = $this->createOrAdoptRecord($apiToken, $zoneId, $service, $protocol, $joinHost, $fqdn, $priority, $weight, $port, $target, $ttl, $server->id);
+                [$created, $createdAction] = $this->createOrAdoptRecord($apiToken, $zoneId, $service, $protocol, $joinHost, $fqdn, $priority, $weight, $port, $target, $ttl, $server->id, $adoptUnmanaged);
                 $cfRecordId = (string) ($created['id'] ?? '');
-                $action = 'created';
+                $action = $createdAction;
             }
 
             CloudflareSrvRecord::query()->updateOrCreate(
@@ -588,6 +603,9 @@ class SrvSyncService
         }
     }
 
+    /**
+     * @return array{0: array<string, mixed>, 1: 'created'|'updated'|'unchanged'}
+     */
     private function createOrAdoptRecord(
         string $apiToken,
         string $zoneId,
@@ -600,27 +618,85 @@ class SrvSyncService
         int $port,
         string $target,
         int $ttl,
-        int $serverId
+        int $serverId,
+        bool $adoptUnmanaged = false
     ): array {
-        $existingCf = $this->cloudflare->findSrvRecord($apiToken, $zoneId, $fqdn);
-        if ($existingCf !== null && !empty($existingCf['id'])) {
+        $existingMatches = $this->cloudflare->findSrvRecords($apiToken, $zoneId, $fqdn);
+        $unclaimed = [];
+
+        foreach ($existingMatches as $existingCf) {
+            $cfId = (string) ($existingCf['id'] ?? '');
+            if ($cfId === '') {
+                continue;
+            }
+
             $claimedLocally = CloudflareSrvRecord::query()
-                ->where('cf_record_id', (string) $existingCf['id'])
+                ->where('cf_record_id', $cfId)
                 ->where('server_id', '!=', $serverId)
                 ->exists();
 
             if ($claimedLocally) {
-                throw new RuntimeException("Cloudflare SRV record {$fqdn} is already managed by another server.");
+                continue;
             }
 
             if ($this->remoteMatches($existingCf, $fqdn, $target, $port, $priority, $weight)) {
-                return $existingCf;
+                return [$existingCf, 'unchanged'];
             }
 
-            throw new RuntimeException("An unmanaged Cloudflare SRV record already exists for {$fqdn}. Refusing to overwrite external DNS records.");
+            $unclaimed[] = $existingCf;
         }
 
-        return $this->cloudflare->createSrvRecord(
+        if (!empty($existingMatches) && empty($unclaimed)) {
+            throw new RuntimeException("Cloudflare SRV record {$fqdn} is already managed by another server.");
+        }
+
+        // Prefer any existing record that already targets this exact server host + port.
+        foreach ($unclaimed as $candidate) {
+            if ($this->remoteMatchesEndpoint($candidate, $fqdn, $target, $port)) {
+                $updated = $this->cloudflare->updateSrvRecord(
+                    $apiToken,
+                    $zoneId,
+                    (string) $candidate['id'],
+                    $service,
+                    $protocol,
+                    $joinHost,
+                    $priority,
+                    $weight,
+                    $port,
+                    $target,
+                    $ttl
+                );
+
+                return [$updated ?? $candidate, 'updated'];
+            }
+        }
+
+        if (!empty($unclaimed)) {
+            if (!$adoptUnmanaged) {
+                throw new RuntimeException(
+                    "An unmanaged Cloudflare SRV record already exists for {$fqdn}. Enable 'Adopt Unmanaged Records' or click 'Adopt & Force Sync' to take ownership."
+                );
+            }
+
+            $targetRecord = $unclaimed[0];
+            $updated = $this->cloudflare->updateSrvRecord(
+                $apiToken,
+                $zoneId,
+                (string) $targetRecord['id'],
+                $service,
+                $protocol,
+                $joinHost,
+                $priority,
+                $weight,
+                $port,
+                $target,
+                $ttl
+            );
+
+            return [$updated ?? $targetRecord, 'updated'];
+        }
+
+        $created = $this->cloudflare->createSrvRecord(
             $apiToken,
             $zoneId,
             $service,
@@ -632,15 +708,24 @@ class SrvSyncService
             $target,
             $ttl
         );
+
+        return [$created, 'created'];
+    }
+
+    private function remoteMatchesEndpoint(array $remote, string $fqdn, string $target, int $port): bool
+    {
+        $data = is_array($remote['data'] ?? null) ? $remote['data'] : [];
+
+        return strtolower((string) ($remote['name'] ?? '')) === strtolower($fqdn)
+            && strtolower(rtrim((string) ($data['target'] ?? ''), '.')) === strtolower($target)
+            && (int) ($data['port'] ?? 0) === $port;
     }
 
     private function remoteMatches(array $remote, string $fqdn, string $target, int $port, int $priority, int $weight): bool
     {
         $data = is_array($remote['data'] ?? null) ? $remote['data'] : [];
 
-        return strtolower((string) ($remote['name'] ?? '')) === strtolower($fqdn)
-            && strtolower(rtrim((string) ($data['target'] ?? ''), '.')) === strtolower($target)
-            && (int) ($data['port'] ?? 0) === $port
+        return $this->remoteMatchesEndpoint($remote, $fqdn, $target, $port)
             && (int) ($data['priority'] ?? -1) === $priority
             && (int) ($data['weight'] ?? -1) === $weight;
     }
@@ -651,13 +736,37 @@ class SrvSyncService
         ?CloudflareSrvRecord $existing,
         string $domain,
         string $service,
-        string $protocol
+        string $protocol,
+        string $target,
+        int $port,
+        bool $adoptUnmanaged
     ): string {
-        if ($existing && ($existing->is_custom || !$setting->sync_on_rename)) {
-            return $existing->subdomain;
+        if ($existing) {
+            if ($existing->is_custom) {
+                return $existing->subdomain;
+            }
+
+            // If a previous auto-sync failed because of an unmanaged conflict and adopt mode is off,
+            // pick a clean non-conflicting slug rather than staying stuck on the errored name.
+            $shouldRepickOnConflict = !$adoptUnmanaged
+                && empty($existing->cf_record_id)
+                && !empty($existing->last_error);
+
+            if (!$setting->sync_on_rename && !$shouldRepickOnConflict) {
+                return $existing->subdomain;
+            }
         }
 
-        return $this->generateUniqueSlugSubdomain($server, $setting, $domain, $service, $protocol);
+        return $this->generateUniqueSlugSubdomain(
+            $server,
+            $setting,
+            $domain,
+            $service,
+            $protocol,
+            checkCloudflare: !$adoptUnmanaged,
+            target: $target,
+            port: $port
+        );
     }
 
     private function generateUniqueSlugSubdomain(
@@ -665,7 +774,10 @@ class SrvSyncService
         CloudflareSrvSetting $setting,
         string $domain,
         string $service,
-        string $protocol
+        string $protocol,
+        bool $checkCloudflare = false,
+        ?string $target = null,
+        int $port = 0
     ): string {
         $min = max(1, (int) $setting->min_subdomain_length);
         $max = min(63, max($min, (int) $setting->max_subdomain_length));
@@ -684,21 +796,47 @@ class SrvSyncService
         }
 
         $reserved = $setting->reservedList();
+        $apiToken = $checkCloudflare ? (string) $setting->getApiToken() : '';
+        $zoneId = $checkCloudflare ? (string) $setting->zone_id : '';
+        $cfProbes = 0;
 
-        return DB::transaction(function () use ($base, $max, $reserved, $domain, $service, $protocol, $server): string {
+        return DB::transaction(function () use ($base, $max, $reserved, $domain, $service, $protocol, $server, $checkCloudflare, $apiToken, $zoneId, $target, $port, &$cfProbes): string {
             $candidate = $base;
             $attempt = 1;
 
-            while (
-                in_array($candidate, $reserved, true)
-                || CloudflareSrvRecord::query()
-                    ->where('domain', $domain)
-                    ->where('subdomain', $candidate)
-                    ->where('service', $service)
-                    ->where('protocol', $protocol)
-                    ->where('server_id', '!=', $server->id)
-                    ->exists()
-            ) {
+            while (true) {
+                $takenLocally = in_array($candidate, $reserved, true)
+                    || CloudflareSrvRecord::query()
+                        ->where('domain', $domain)
+                        ->where('subdomain', $candidate)
+                        ->where('service', $service)
+                        ->where('protocol', $protocol)
+                        ->where('server_id', '!=', $server->id)
+                        ->exists();
+
+                $takenRemotely = false;
+                if (!$takenLocally && $checkCloudflare && $apiToken !== '' && $zoneId !== '' && $cfProbes < 8) {
+                    $cfProbes++;
+                    $fqdn = "{$service}.{$protocol}.{$candidate}.{$domain}";
+                    try {
+                        $remoteMatches = $this->cloudflare->findSrvRecords($apiToken, $zoneId, $fqdn);
+                        foreach ($remoteMatches as $remote) {
+                            // If a remote record already points to this exact server endpoint, we can adopt it.
+                            if ($target !== null && $port > 0 && $this->remoteMatchesEndpoint($remote, $fqdn, $target, $port)) {
+                                $takenRemotely = false;
+                                break;
+                            }
+                            $takenRemotely = true;
+                        }
+                    } catch (Throwable) {
+                        $takenRemotely = false;
+                    }
+                }
+
+                if (!$takenLocally && !$takenRemotely) {
+                    break;
+                }
+
                 $attempt++;
                 if ($attempt > 50) {
                     $suffix = '-' . strtolower((string) $server->uuidShort);

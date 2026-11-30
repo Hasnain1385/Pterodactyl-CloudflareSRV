@@ -1,6 +1,13 @@
+Navigation:
+  Routes:
+    - { Name: 'Join Domain', Path: '/domain', Type: 'server', Component: 'Server/DomainRoutePage', AdminOnly: 'false' }
+
 Dashboard:
-  Server:
-    Terminal:
-      BeforeInformation: 'Server/TerminalJoinAddress'
-    Network:
-      BeforeContent: 'Server/NetworkSrvManager'
+  Serverlist:
+    BeforeContent: 'Dashboard/ServerListAddressPatcher'
+
+Server:
+  Terminal:
+    BeforeInformation: 'Server/TerminalJoinAddress'
+  Network:
+    BeforeContent: 'Server/NetworkSrvManager'

@@ -51,9 +51,11 @@ class CloudflareApiClient
     }
 
     /**
-     * Look up an existing SRV record by exact FQDN.
+     * Fetch all matching SRV records for an exact FQDN.
+     *
+     * @return array<int, array<string, mixed>>
      */
-    public function findSrvRecord(string $apiToken, string $zoneId, string $fqdn): ?array
+    public function findSrvRecords(string $apiToken, string $zoneId, string $fqdn): array
     {
         $response = $this->client($apiToken)->get("/zones/{$zoneId}/dns_records", [
             'type' => 'SRV',
@@ -63,16 +65,27 @@ class CloudflareApiClient
 
         $records = $this->unwrap($response->json(), $response->status(), 'Failed to query Cloudflare DNS records');
         if (!is_array($records) || empty($records)) {
-            return null;
+            return [];
         }
 
+        $matches = [];
         foreach ($records as $record) {
             if (is_array($record) && strtolower((string) ($record['name'] ?? '')) === strtolower($fqdn)) {
-                return $record;
+                $matches[] = $record;
             }
         }
 
-        return is_array($records[0] ?? null) ? $records[0] : null;
+        return $matches;
+    }
+
+    /**
+     * Look up an existing SRV record by exact FQDN.
+     */
+    public function findSrvRecord(string $apiToken, string $zoneId, string $fqdn): ?array
+    {
+        $matches = $this->findSrvRecords($apiToken, $zoneId, $fqdn);
+
+        return $matches[0] ?? null;
     }
 
     /**

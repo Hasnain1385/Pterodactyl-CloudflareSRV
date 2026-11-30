@@ -214,5 +214,54 @@
     letter-spacing: 0.05em;
     text-transform: uppercase;
     color: #9ca3af;
-    margin: 0.25rem 0 0.6rem 0;
+    margin: 0.45rem 0 0.6rem 0;
+}
+
+.cfsrv-alloc-row {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    justify-content: space-between;
+    gap: 1rem;
+    background-color: rgba(31, 41, 55, 0.9);
+    border: 1px solid rgba(16, 185, 129, 0.45);
+    border-radius: 0.375rem;
+    padding: 0.85rem 1rem;
+    margin-bottom: 1.15rem;
+    cursor: pointer;
+    transition: border-color 150ms ease, background-color 150ms ease;
+}
+
+.cfsrv-alloc-row:hover {
+    border-color: rgba(52, 211, 153, 0.75);
+    background-color: rgba(31, 41, 55, 1);
+}
+
+.cfsrv-alloc-col {
+    display: flex;
+    flex-direction: column;
+    gap: 0.15rem;
+    min-width: 140px;
+}
+
+.cfsrv-alloc-label {
+    font-size: 0.68rem;
+    text-transform: uppercase;
+    letter-spacing: 0.05em;
+    color: #9ca3af;
+    font-weight: 600;
+}
+
+.cfsrv-alloc-value {
+    font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+    font-size: 0.85rem;
+    color: #f9fafb;
+    font-weight: 600;
+}
+
+.cfsrv-alloc-actions {
+    display: flex;
+    align-items: center;
+    gap: 0.5rem;
+    margin-left: auto;
 }

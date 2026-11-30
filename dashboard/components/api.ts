@@ -13,6 +13,7 @@ export interface SrvStatusResponse {
     target: string | null;
     port: number | null;
     fallback_address: string;
+    raw_addresses: string[];
     is_custom: boolean;
     synced: boolean;
     last_error: string | null;
@@ -20,6 +21,21 @@ export interface SrvStatusResponse {
     min_length: number;
     max_length: number;
 }
+
+export interface ServerListSrvEntry {
+    join_address: string;
+    raw_addresses: string[];
+}
+
+export interface ServerListSrvResponse {
+    configured: boolean;
+    servers: Record<string, ServerListSrvEntry>;
+}
+
+export const listServerSrvs = async (): Promise<ServerListSrvResponse> => {
+    const { data } = await http.get<ServerListSrvResponse>('/api/client/extensions/cloudflaresrv/servers');
+    return data;
+};
 
 export const getServerSrv = async (serverId: string): Promise<SrvStatusResponse> => {
     const { data } = await http.get<SrvStatusResponse>(
@@ -41,6 +57,33 @@ export const resetServerSrv = async (serverId: string): Promise<SrvStatusRespons
         `/api/client/extensions/cloudflaresrv/servers/${encodeURIComponent(serverId)}/reset`
     );
     return data;
+};
+
+export const copyToClipboard = async (text: string): Promise<boolean> => {
+    if (!text) return false;
+    try {
+        if (navigator.clipboard && navigator.clipboard.writeText) {
+            await navigator.clipboard.writeText(text);
+            return true;
+        }
+    } catch {
+        // Fall back to execCommand below.
+    }
+
+    try {
+        const el = document.createElement('textarea');
+        el.value = text;
+        el.setAttribute('readonly', '');
+        el.style.position = 'fixed';
+        el.style.opacity = '0';
+        document.body.appendChild(el);
+        el.select();
+        const ok = document.execCommand('copy');
+        document.body.removeChild(el);
+        return ok;
+    } catch {
+        return false;
+    }
 };
 
 export const extractApiError = (error: unknown): string => {
