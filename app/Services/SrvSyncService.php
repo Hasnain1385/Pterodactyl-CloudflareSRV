@@ -147,10 +147,10 @@ class SrvSyncService
 
         [$service, $protocol] = $serviceProto;
         $domain = $this->normalizeDomain((string) $setting->base_domain);
-        [$directTarget, $port, $proxyHostTarget] = $this->resolveSyncEndpoint($server, $setting);
+        [$target, $port] = $this->resolveTargetAndPort($server, $setting);
 
-        if ($directTarget === null || $port <= 0) {
-            $message = $directTarget === null
+        if ($target === null || $port <= 0) {
+            $message = $target === null
                 ? 'No valid hostname target could be resolved (set node Public IP, target override, node FQDN, allocation alias, or global target).'
                 : 'Server has no primary allocation port.';
 
@@ -162,23 +162,18 @@ class SrvSyncService
         }
 
         $adoptUnmanaged = $forceAdopt || (bool) $setting->adopt_unmanaged;
-        $subdomain = $this->determineDesiredSubdomain($server, $setting, $existing, $domain, $service, $protocol, $directTarget, $port, $adoptUnmanaged);
+        $subdomain = $this->determineDesiredSubdomain($server, $setting, $existing, $domain, $service, $protocol, $target, $port, $adoptUnmanaged);
         $joinHost = "{$subdomain}.{$domain}";
-        $target = $proxyHostTarget !== null ? $joinHost : $directTarget;
         $fqdn = "{$service}.{$protocol}.{$joinHost}";
         $priority = (int) $setting->default_priority;
         $weight = (int) $setting->default_weight;
-
-        $proxyHostMatches = $proxyHostTarget !== null
-            ? !empty($existing?->proxy_host_record_id)
-            : empty($existing?->proxy_host_record_id);
 
         // Fast path: nothing changed locally and we already have a synced CF record ID.
         if (
             !$verifyWithCloudflare
             && $existing
             && !empty($existing->cf_record_id)
-            && $proxyHostMatches
+            && empty($existing->proxy_host_record_id)
             && empty($existing->last_error)
             && $existing->fqdn === $fqdn
             && $existing->target === $target
@@ -206,7 +201,6 @@ class SrvSyncService
             weight: $weight,
             verifyWithCloudflare: $verifyWithCloudflare,
             adoptUnmanaged: $adoptUnmanaged,
-            proxyHostTarget: $proxyHostTarget,
         );
 
         $this->triggerVelocitySyncForServer($server);
@@ -238,13 +232,12 @@ class SrvSyncService
         $domain = $this->normalizeDomain((string) $setting->base_domain);
         $subdomain = $this->validateCustomSubdomain($rawSubdomain, $setting, $domain, $service, $protocol, $server->id);
 
-        [$directTarget, $port, $proxyHostTarget] = $this->resolveSyncEndpoint($server, $setting);
-        if ($directTarget === null || $port <= 0) {
+        [$target, $port] = $this->resolveTargetAndPort($server, $setting);
+        if ($target === null || $port <= 0) {
             throw new RuntimeException('Server allocation or target hostname is missing.');
         }
 
         $joinHost = "{$subdomain}.{$domain}";
-        $target = $proxyHostTarget !== null ? $joinHost : $directTarget;
         $fqdn = "{$service}.{$protocol}.{$joinHost}";
         $existing = CloudflareSrvRecord::query()->where('server_id', $server->id)->first();
 
@@ -271,7 +264,6 @@ class SrvSyncService
             weight: (int) $setting->default_weight,
             verifyWithCloudflare: false,
             forceCustom: true,
-            proxyHostTarget: $proxyHostTarget,
         );
 
         $this->triggerVelocitySyncForServer($server);
@@ -299,9 +291,9 @@ class SrvSyncService
         $domain = $this->normalizeDomain((string) $setting->base_domain);
         $existing = CloudflareSrvRecord::query()->where('server_id', $server->id)->first();
 
-        [$directTarget, $port, $proxyHostTarget] = $this->resolveSyncEndpoint($server, $setting);
+        [$target, $port] = $this->resolveTargetAndPort($server, $setting);
 
-        if ($directTarget === null || $port <= 0) {
+        if ($target === null || $port <= 0) {
             throw new RuntimeException('Server allocation or target hostname is missing.');
         }
 
@@ -313,12 +305,11 @@ class SrvSyncService
             $service,
             $protocol,
             checkCloudflare: !$adoptUnmanaged,
-            target: $directTarget,
+            target: $target,
             port: $port
         );
 
         $joinHost = "{$subdomain}.{$domain}";
-        $target = $proxyHostTarget !== null ? $joinHost : $directTarget;
         $fqdn = "{$service}.{$protocol}.{$joinHost}";
 
         $this->pushToCloudflare(
@@ -337,7 +328,6 @@ class SrvSyncService
             verifyWithCloudflare: false,
             forceCustom: false,
             adoptUnmanaged: $adoptUnmanaged,
-            proxyHostTarget: $proxyHostTarget,
         );
 
         $this->triggerVelocitySyncForServer($server);
@@ -433,13 +423,12 @@ class SrvSyncService
     }
 
     /**
-     * Resolve [directOrProxyTarget, port, proxyHostTarget] for SRV provisioning.
-     * When routed through Velocity, proxyHostTarget is non-null so the SRV target uses joinHost
-     * (preserving Minecraft's handshake hostname for Velocity [forced-hosts]) backed by a CNAME/A record.
+     * Resolve the SRV [target, port] pair, pointing to the single configured node public target
+     * (either the Velocity proxy's node target+port when proxy DNS routing is enabled, or the server's own node target+port).
      *
-     * @return array{0: ?string, 1: int, 2: ?string}
+     * @return array{0: ?string, 1: int}
      */
-    private function resolveSyncEndpoint(Server $server, CloudflareSrvSetting $setting): array
+    public function resolveTargetAndPort(Server $server, CloudflareSrvSetting $setting): array
     {
         $routingProxy = $this->findRoutingProxyForServer($server);
         if ($routingProxy && $routingProxy->server) {
@@ -447,27 +436,14 @@ class SrvSyncService
             $proxyTarget = $this->resolveNodeDirectTarget($routingProxy->server, $setting);
             $proxyPort = (int) ($routingProxy->server->allocation?->port ?? 0);
             if ($proxyTarget !== null && $proxyPort > 0) {
-                return [$proxyTarget, $proxyPort, $proxyTarget];
+                return [$proxyTarget, $proxyPort];
             }
         }
 
         return [
             $this->resolveNodeDirectTarget($server, $setting),
             (int) ($server->allocation?->port ?? 0),
-            null,
         ];
-    }
-
-    /**
-     * Resolve the SRV [target, port] pair, honoring optional proxy-routed DNS if explicitly enabled.
-     *
-     * @return array{0: ?string, 1: int}
-     */
-    public function resolveTargetAndPort(Server $server, CloudflareSrvSetting $setting): array
-    {
-        [$target, $port] = $this->resolveSyncEndpoint($server, $setting);
-
-        return [$target, $port];
     }
 
     /**
@@ -795,8 +771,7 @@ class SrvSyncService
         int $weight,
         bool $verifyWithCloudflare,
         ?bool $forceCustom = null,
-        bool $adoptUnmanaged = false,
-        ?string $proxyHostTarget = null
+        bool $adoptUnmanaged = false
     ): string {
         $apiToken = (string) $setting->getApiToken();
         $zoneId = (string) $setting->zone_id;
@@ -805,25 +780,13 @@ class SrvSyncService
         $isCustom = $forceCustom ?? ($existing?->is_custom ?? false);
 
         try {
+            // Remove any legacy per-client CNAME/A record created by v1.1.1-v1.1.3.
             $proxyHostRecordId = $existing?->proxy_host_record_id;
-            if ($proxyHostTarget !== null && strtolower($proxyHostTarget) !== strtolower($joinHost)) {
-                $existingJoinHost = $existing ? strtolower($existing->subdomain . '.' . $existing->domain) : '';
-                $hostChanged = $existingJoinHost !== strtolower($joinHost);
-                $proxyHostRecordId = $this->ensureProxyHostRecord(
-                    $apiToken,
-                    $zoneId,
-                    $proxyHostRecordId,
-                    $joinHost,
-                    $proxyHostTarget,
-                    $ttl,
-                    $adoptUnmanaged,
-                    $verifyWithCloudflare || $hostChanged
-                );
-            } elseif (!empty($proxyHostRecordId)) {
+            if (!empty($proxyHostRecordId)) {
                 try {
                     $this->cloudflare->deleteRecord($apiToken, $zoneId, $proxyHostRecordId);
                 } catch (Throwable) {
-                    // Best-effort cleanup when switching back from proxy DNS mode.
+                    // Best-effort cleanup of legacy companion CNAME/A record.
                 }
                 $proxyHostRecordId = null;
             }
@@ -1339,79 +1302,6 @@ class SrvSyncService
 
             return $candidate;
         });
-    }
-
-    private function ensureProxyHostRecord(
-        string $apiToken,
-        string $zoneId,
-        ?string $existingRecordId,
-        string $joinHost,
-        string $proxyTarget,
-        int $ttl,
-        bool $adoptUnmanaged,
-        bool $checkRemote
-    ): string {
-        $type = filter_var($proxyTarget, FILTER_VALIDATE_IP, FILTER_FLAG_IPV6) !== false
-            ? 'AAAA'
-            : (filter_var($proxyTarget, FILTER_VALIDATE_IP) !== false ? 'A' : 'CNAME');
-
-        $recordId = trim((string) $existingRecordId);
-        if ($recordId !== '') {
-            if (!$checkRemote) {
-                return $recordId;
-            }
-
-            $remote = $this->cloudflare->getRecord($apiToken, $zoneId, $recordId);
-            if ($remote !== null) {
-                if (strtoupper((string) ($remote['type'] ?? '')) === $type) {
-                    $sameName = strcasecmp((string) ($remote['name'] ?? ''), $joinHost) === 0;
-                    $sameContent = strcasecmp(rtrim((string) ($remote['content'] ?? ''), '.'), rtrim($proxyTarget, '.')) === 0;
-                    $unproxied = ($remote['proxied'] ?? false) === false;
-                    if ($sameName && $sameContent && $unproxied) {
-                        return $recordId;
-                    }
-
-                    $updated = $this->cloudflare->updateAddressRecord($apiToken, $zoneId, $recordId, $type, $joinHost, $proxyTarget, $ttl, false);
-                    if ($updated !== null) {
-                        return (string) ($updated['id'] ?? $recordId);
-                    }
-                } else {
-                    try {
-                        $this->cloudflare->deleteRecord($apiToken, $zoneId, $recordId);
-                    } catch (Throwable) {
-                        // Best-effort cleanup if record type changed.
-                    }
-                }
-            }
-        }
-
-        $matches = $this->cloudflare->findAddressRecords($apiToken, $zoneId, $type, $joinHost);
-        foreach ($matches as $match) {
-            $matchedId = (string) ($match['id'] ?? '');
-            if ($matchedId === '') {
-                continue;
-            }
-
-            $sameContent = strcasecmp(rtrim((string) ($match['content'] ?? ''), '.'), rtrim($proxyTarget, '.')) === 0;
-            $unproxied = ($match['proxied'] ?? false) === false;
-            if ($sameContent && $unproxied) {
-                return $matchedId;
-            }
-
-            if (!$adoptUnmanaged) {
-                throw new RuntimeException(
-                    "An unmanaged Cloudflare {$type} record already exists for {$joinHost}. Enable 'Adopt Unmanaged Records' or remove it to route via Velocity."
-                );
-            }
-
-            $updated = $this->cloudflare->updateAddressRecord($apiToken, $zoneId, $matchedId, $type, $joinHost, $proxyTarget, $ttl, false);
-
-            return (string) ($updated['id'] ?? $matchedId);
-        }
-
-        $created = $this->cloudflare->createAddressRecord($apiToken, $zoneId, $type, $joinHost, $proxyTarget, $ttl, false);
-
-        return (string) ($created['id'] ?? '');
     }
 
     private function sanitizeHostname(string $value): ?string

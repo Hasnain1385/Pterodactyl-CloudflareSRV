@@ -14,7 +14,7 @@ use ZipArchive;
 class UpdateService
 {
     public const DEFAULT_REPO = 'Hasnain1385/Pterodactyl-CloudflareSRV';
-    public const CURRENT_VERSION = '1.1.3';
+    public const CURRENT_VERSION = '1.1.4';
 
     public function getInstalledVersion(): string
     {
