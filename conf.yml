@@ -1,9 +1,9 @@
 info:
   name: 'Cloudflare SRV'
   identifier: 'cloudflaresrv'
-  description: 'Automated Cloudflare DNS SRV provisioning for Pterodactyl servers with native Console/Network address injection, custom client join domains, and in-place GitHub updates.'
+  description: 'Automated Cloudflare DNS SRV provisioning for Pterodactyl servers with native Console/Network address injection, custom client join domains, Velocity proxy auto-registration, and in-place GitHub updates.'
   flags: ''
-  version: '1.0.0'
+  version: '1.1.0'
   target: 'beta-2026-05'
   author: 'Nain Digital Service'
   icon: 'icon.svg'

@@ -15,11 +15,13 @@ class CloudflareSrvEggConfig extends Model
         'enabled',
         'service',
         'protocol',
+        'velocity_enabled',
     ];
 
     protected $casts = [
         'egg_id' => 'integer',
         'enabled' => 'boolean',
+        'velocity_enabled' => 'boolean',
     ];
 
     public function egg(): BelongsTo

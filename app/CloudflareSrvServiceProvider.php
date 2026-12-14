@@ -10,6 +10,8 @@ use Pterodactyl\BlueprintFramework\Extensions\cloudflaresrv\Observers\ServerObse
 use Pterodactyl\BlueprintFramework\Extensions\cloudflaresrv\Services\CloudflareApiClient;
 use Pterodactyl\BlueprintFramework\Extensions\cloudflaresrv\Services\SrvSyncService;
 use Pterodactyl\BlueprintFramework\Extensions\cloudflaresrv\Services\UpdateService;
+use Pterodactyl\BlueprintFramework\Extensions\cloudflaresrv\Services\VelocitySyncService;
+use Pterodactyl\BlueprintFramework\Extensions\cloudflaresrv\Services\VelocityTomlService;
 use Pterodactyl\Models\Allocation;
 use Pterodactyl\Models\Node;
 use Pterodactyl\Models\Server;
@@ -20,6 +22,8 @@ class CloudflareSrvServiceProvider extends ServiceProvider
     public function register(): void
     {
         $this->app->singleton(CloudflareApiClient::class);
+        $this->app->singleton(VelocityTomlService::class);
+        $this->app->singleton(VelocitySyncService::class);
         $this->app->singleton(SrvSyncService::class);
         $this->app->singleton(UpdateService::class);
     }

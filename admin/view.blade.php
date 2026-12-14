@@ -354,7 +354,7 @@
 
     .cfsrv-grid-nodes-eggs {
         display: grid;
-        grid-template-columns: 5fr 7fr;
+        grid-template-columns: 6fr 6fr;
         gap: 18px;
     }
 
@@ -831,6 +831,10 @@
             <span>Nodes &amp; Eggs</span>
             <span class="cfsrv-tab-count">{{ $nodes->count() }}</span>
         </button>
+        <button type="button" class="cfsrv-tab-btn {{ $activeTab === 'velocity' ? 'is-active' : '' }}" data-cfsrv-tab="velocity">
+            <span>Velocity Proxy</span>
+            <span class="cfsrv-tab-count">{{ $stats['velocity_proxies'] }}</span>
+        </button>
         <button type="button" class="cfsrv-tab-btn {{ $activeTab === 'records' ? 'is-active' : '' }}" data-cfsrv-tab="records">
             <span>Managed SRV Records</span>
             <span class="cfsrv-tab-count">{{ $stats['total'] }}</span>
@@ -1077,12 +1081,12 @@
         {{-- TAB 2: Nodes & Eggs --}}
         <div class="cfsrv-panel {{ $activeTab === 'routing' ? 'is-active' : '' }}" data-cfsrv-panel="routing">
             <div class="cfsrv-grid-nodes-eggs">
-                {{-- Per-Node Overrides --}}
+                {{-- Per-Node Network & Target Overrides --}}
                 <div class="cfsrv-card">
                     <div class="cfsrv-card-head">
                         <div>
-                            <h3 class="cfsrv-card-title">Per-Node Target Overrides</h3>
-                            <p class="cfsrv-card-sub">Optional hostname override per node (e.g. unproxied A record)</p>
+                            <h3 class="cfsrv-card-title">Per-Node Network &amp; Target Mapping</h3>
+                            <p class="cfsrv-card-sub">Set Public IP/Host for Cloudflare SRV and optional Local/GRE IP for Velocity backend connections</p>
                         </div>
                     </div>
                     <div class="cfsrv-table-wrap cfsrv-table-scroll">
@@ -1090,7 +1094,8 @@
                             <thead>
                                 <tr>
                                     <th>Node</th>
-                                    <th>Node FQDN</th>
+                                    <th>Public IP / Host (SRV)</th>
+                                    <th>Local / GRE IP (Velocity)</th>
                                     <th>Target Override</th>
                                 </tr>
                             </thead>
@@ -1098,21 +1103,46 @@
                                 @forelse ($nodes as $node)
                                     @php $nodeCfg = $nodeConfigs->get($node->id); @endphp
                                     <tr>
-                                        <td><strong>{{ $node->name }}</strong></td>
-                                        <td><span class="cfsrv-code">{{ $node->fqdn }}</span></td>
+                                        <td>
+                                            <strong>{{ $node->name }}</strong>
+                                            <div style="margin-top:3px;"><span class="cfsrv-code">{{ $node->fqdn }}</span></div>
+                                        </td>
+                                        <td>
+                                            <input
+                                                type="text"
+                                                name="nodes[{{ $node->id }}][public_ip]"
+                                                class="cfsrv-input cfsrv-input--sm"
+                                                value="{{ old("nodes.{$node->id}.public_ip", $nodeCfg?->public_ip) }}"
+                                                placeholder="e.g. 203.0.113.10"
+                                            >
+                                            @if ($nodeCfg?->public_dns_hostname)
+                                                <div style="font-size:11px; color:#34d399; margin-top:3px;">
+                                                    DNS A/AAAA: <code>{{ $nodeCfg->public_dns_hostname }}</code>
+                                                </div>
+                                            @endif
+                                        </td>
+                                        <td>
+                                            <input
+                                                type="text"
+                                                name="nodes[{{ $node->id }}][local_ip_override]"
+                                                class="cfsrv-input cfsrv-input--sm"
+                                                value="{{ old("nodes.{$node->id}.local_ip_override", $nodeCfg?->local_ip_override) }}"
+                                                placeholder="Panel alloc IP (or 10.x)"
+                                            >
+                                        </td>
                                         <td>
                                             <input
                                                 type="text"
                                                 name="nodes[{{ $node->id }}][target_override]"
                                                 class="cfsrv-input cfsrv-input--sm"
                                                 value="{{ old("nodes.{$node->id}.target_override", $nodeCfg?->target_override) }}"
-                                                placeholder="e.g. onboard.nexpk.com"
+                                                placeholder="Optional hostname"
                                             >
                                         </td>
                                     </tr>
                                 @empty
                                     <tr>
-                                        <td colspan="3" style="text-align:center; color:#94a3b8; padding:24px;">No nodes configured yet.</td>
+                                        <td colspan="4" style="text-align:center; color:#94a3b8; padding:24px;">No nodes configured yet.</td>
                                     </tr>
                                 @endforelse
                             </tbody>
@@ -1124,8 +1154,8 @@
                 <div class="cfsrv-card">
                     <div class="cfsrv-card-head">
                         <div>
-                            <h3 class="cfsrv-card-title">Per-Egg SRV Configuration</h3>
-                            <p class="cfsrv-card-sub">Enable SRV creation and customize service/protocol per egg</p>
+                            <h3 class="cfsrv-card-title">Per-Egg SRV &amp; Velocity Rules</h3>
+                            <p class="cfsrv-card-sub">Enable Cloudflare SRV, service/protocol, and Velocity auto-registration per egg</p>
                         </div>
                         <input
                             type="text"
@@ -1140,9 +1170,10 @@
                             <thead>
                                 <tr>
                                     <th>Nest / Egg</th>
-                                    <th style="width: 74px;">Enabled</th>
-                                    <th style="width: 150px;">Service</th>
-                                    <th style="width: 100px;">Protocol</th>
+                                    <th style="width: 66px;">SRV</th>
+                                    <th style="width: 72px;">Velocity</th>
+                                    <th style="width: 130px;">Service</th>
+                                    <th style="width: 92px;">Protocol</th>
                                 </tr>
                             </thead>
                             <tbody id="cfsrv-egg-tbody">
@@ -1151,6 +1182,7 @@
                                         @php
                                             $eggCfg = $eggConfigs->get($egg->id);
                                             $isEnabled = $eggCfg ? $eggCfg->enabled : ($defaultEnabledMap[$egg->id] ?? false);
+                                            $isVelocityEnabled = $eggCfg ? (bool) $eggCfg->velocity_enabled : ($defaultVelocityEggMap[$egg->id] ?? false);
                                             $eggService = $eggCfg ? $eggCfg->service : $setting->default_service;
                                             $eggProto = $eggCfg ? $eggCfg->protocol : $setting->default_protocol;
                                         @endphp
@@ -1163,6 +1195,13 @@
                                                 <label class="cfsrv-switch" style="margin:0;">
                                                     <input type="hidden" name="eggs[{{ $egg->id }}][enabled]" value="0">
                                                     <input type="checkbox" name="eggs[{{ $egg->id }}][enabled]" value="1" {{ $isEnabled ? 'checked' : '' }}>
+                                                    <span class="cfsrv-switch-slider"></span>
+                                                </label>
+                                            </td>
+                                            <td>
+                                                <label class="cfsrv-switch" style="margin:0;">
+                                                    <input type="hidden" name="eggs[{{ $egg->id }}][velocity_enabled]" value="0">
+                                                    <input type="checkbox" name="eggs[{{ $egg->id }}][velocity_enabled]" value="1" {{ $isVelocityEnabled ? 'checked' : '' }}>
                                                     <span class="cfsrv-switch-slider"></span>
                                                 </label>
                                             </td>
@@ -1186,15 +1225,322 @@
         </div>
 
         {{-- Save Bar (visible on Config & Routing tabs) --}}
-        <div class="cfsrv-save-bar" id="cfsrv-save-bar" style="{{ in_array($activeTab, ['records', 'updates'], true) ? 'display:none;' : '' }}">
+        <div class="cfsrv-save-bar" id="cfsrv-save-bar" style="{{ in_array($activeTab, ['velocity', 'records', 'updates'], true) ? 'display:none;' : '' }}">
             <div style="font-size: 12.5px; color: #94a3b8;">
-                Saves API settings, subdomain rules, node overrides, and per-egg configurations together.
+                Saves API settings, subdomain rules, node network overrides, and per-egg configurations together.
             </div>
             <button type="submit" class="cfsrv-btn cfsrv-btn--primary">
                 <i class="fa fa-save"></i> Save All Settings
             </button>
         </div>
     </form>
+
+    {{-- TAB 3: Velocity Proxy Integration (independent forms, never nested) --}}
+    <div class="cfsrv-panel {{ $activeTab === 'velocity' ? 'is-active' : '' }}" data-cfsrv-panel="velocity">
+        <div class="cfsrv-alert" style="background: rgba(56, 189, 248, 0.1); border-color: rgba(56, 189, 248, 0.3); color: #bae6fd;">
+            <i class="fa fa-info-circle" style="margin-top: 2px;"></i>
+            <div>
+                <strong>Multi-Server Velocity Integration (Local &amp; GRE Edge Wings Nodes):</strong>
+                Link your panel-hosted Velocity server below. Eligible client servers are automatically added to <code>[servers]</code> using their panel private IP &amp; port (or node Local/GRE IP override) and mapped in <code>[forced-hosts]</code> using their dynamic SRV join domain. Manual servers and <code>try = [...]</code> are preserved untouched.
+                <span style="color:#fde68a;">Tip: On multi-client proxies, restrict <code>velocity.command.server</code> on Velocity so players cannot switch between other clients' servers via <code>/server</code>.</span>
+            </div>
+        </div>
+
+        <div class="cfsrv-grid-2" style="margin-bottom: 18px;">
+            {{-- Add / Update Velocity Proxy Form --}}
+            <div class="cfsrv-card">
+                <div class="cfsrv-card-head">
+                    <div>
+                        <h3 class="cfsrv-card-title">Link Velocity Proxy Server</h3>
+                        <p class="cfsrv-card-sub">Select a Velocity server on any local or edge Wings node in this panel</p>
+                    </div>
+                </div>
+                <div class="cfsrv-card-body">
+                    <form action="{{ route('admin.extensions.cloudflaresrv.index') }}" method="POST" style="margin:0;">
+                        {!! csrf_field() !!}
+                        {!! method_field('PATCH') !!}
+                        <input type="hidden" name="_action" value="save_velocity_proxy">
+
+                        <div class="cfsrv-field">
+                            <label class="cfsrv-label" for="velocity_server_id">Velocity Server (Panel / Edge Wings Node)</label>
+                            <select id="velocity_server_id" name="server_id" class="cfsrv-select" required>
+                                <option value="">-- Select Velocity Server --</option>
+                                @foreach ($panelServers as $srv)
+                                    @php
+                                        $srvAddr = $srv->allocation ? ($srv->allocation->ip . ':' . $srv->allocation->port) : 'no allocation';
+                                        $eggTag = $srv->egg?->name ? (' · ' . $srv->egg->name) : '';
+                                    @endphp
+                                    <option value="{{ $srv->id }}">
+                                        #{{ $srv->id }} · {{ $srv->name }} ({{ $srv->node?->name ?? 'Unknown Node' }} · {{ $srvAddr }}{{ $eggTag }})
+                                    </option>
+                                @endforeach
+                            </select>
+                            <p class="cfsrv-help">If you select an already-linked server, saving updates its configuration.</p>
+                        </div>
+
+                        <div class="cfsrv-field">
+                            <label class="cfsrv-label" for="velocity_name">Display Label (Optional)</label>
+                            <input type="text" id="velocity_name" name="name" class="cfsrv-input" placeholder="e.g. Edge Velocity Proxy">
+                        </div>
+
+                        <div class="cfsrv-row-2 cfsrv-field">
+                            <div>
+                                <label class="cfsrv-label" for="velocity_config_path">Config File Path</label>
+                                <input type="text" id="velocity_config_path" name="config_path" class="cfsrv-input" value="velocity.toml">
+                            </div>
+                            <div>
+                                <label class="cfsrv-label" for="velocity_reload_command">Reload Console Command</label>
+                                <input type="text" id="velocity_reload_command" name="reload_command" class="cfsrv-input" value="velocity reload">
+                            </div>
+                        </div>
+
+                        <div class="cfsrv-field">
+                            <label class="cfsrv-label">Backend Node Scope (leave all unchecked to sync all nodes)</label>
+                            <div style="display:flex; flex-wrap:wrap; gap:8px;">
+                                @foreach ($nodes as $node)
+                                    <label style="display:inline-flex; align-items:center; gap:6px; padding:5px 10px; background:var(--cf-bg); border:1px solid var(--cf-border); border-radius:7px; font-size:12px; color:#cbd5e1; cursor:pointer;">
+                                        <input type="checkbox" name="node_ids[]" value="{{ $node->id }}">
+                                        <span>{{ $node->name }}</span>
+                                    </label>
+                                @endforeach
+                            </div>
+                        </div>
+
+                        <label class="cfsrv-switch-row">
+                            <span>
+                                <span class="cfsrv-switch-title">Enable Velocity Auto-Sync</span>
+                                <span class="cfsrv-switch-desc">Automatically update <code>velocity.toml</code> when servers are created, changed, or deleted</span>
+                            </span>
+                            <span class="cfsrv-switch">
+                                <input type="hidden" name="enabled" value="0">
+                                <input type="checkbox" name="enabled" value="1" checked>
+                                <span class="cfsrv-switch-slider"></span>
+                            </span>
+                        </label>
+
+                        <label class="cfsrv-switch-row">
+                            <span>
+                                <span class="cfsrv-switch-title">Auto-Send Reload Command</span>
+                                <span class="cfsrv-switch-desc">Runs <code>velocity reload</code> automatically when the proxy is online and config changed</span>
+                            </span>
+                            <span class="cfsrv-switch">
+                                <input type="hidden" name="auto_reload" value="0">
+                                <input type="checkbox" name="auto_reload" value="1" checked>
+                                <span class="cfsrv-switch-slider"></span>
+                            </span>
+                        </label>
+
+                        <label class="cfsrv-switch-row">
+                            <span>
+                                <span class="cfsrv-switch-title">Point Client SRV Records Through Proxy (Optional)</span>
+                                <span class="cfsrv-switch-desc">Keep OFF so client SRV records point directly to each server's own Wings node Public IP &amp; port</span>
+                            </span>
+                            <span class="cfsrv-switch">
+                                <input type="hidden" name="route_dns_through_proxy" value="0">
+                                <input type="checkbox" name="route_dns_through_proxy" value="1">
+                                <span class="cfsrv-switch-slider"></span>
+                            </span>
+                        </label>
+
+                        <button type="submit" class="cfsrv-btn cfsrv-btn--primary" style="margin-top: 6px;">
+                            <i class="fa fa-plus-circle"></i> Save &amp; Sync Velocity Proxy
+                        </button>
+                    </form>
+                </div>
+            </div>
+
+            {{-- Configured Proxies Table --}}
+            <div class="cfsrv-card">
+                <div class="cfsrv-card-head">
+                    <div>
+                        <h3 class="cfsrv-card-title">Configured Velocity Proxies ({{ $velocityProxies->count() }})</h3>
+                        <p class="cfsrv-card-sub">Manage local and GRE-tunneled edge proxy servers</p>
+                    </div>
+                    @if ($velocityProxies->count() > 0)
+                        <form action="{{ route('admin.extensions.cloudflaresrv.index') }}" method="POST" style="margin:0;">
+                            {!! csrf_field() !!}
+                            {!! method_field('PATCH') !!}
+                            <input type="hidden" name="_action" value="sync_velocity_now">
+                            <button type="submit" class="cfsrv-btn cfsrv-btn--sm cfsrv-btn--primary">
+                                <i class="fa fa-refresh"></i> Sync All Proxies
+                            </button>
+                        </form>
+                    @endif
+                </div>
+                <div class="cfsrv-table-wrap cfsrv-table-scroll">
+                    <table class="cfsrv-table">
+                        <thead>
+                            <tr>
+                                <th>Proxy Server</th>
+                                <th>Status &amp; Entries</th>
+                                <th style="width: 220px;">Actions</th>
+                            </tr>
+                        </thead>
+                        <tbody>
+                            @forelse ($velocityProxies as $proxy)
+                                <tr>
+                                    <td>
+                                        <strong>{{ $proxy->name }}</strong>
+                                        <div style="font-size:11.5px; color:#94a3b8; margin-top:2px;">
+                                            @if ($proxy->server)
+                                                #{{ $proxy->server_id }} &middot; {{ $proxy->server->node?->name ?? 'Unknown Node' }}
+                                                &middot; <code>{{ $proxy->config_path }}</code>
+                                            @else
+                                                <span style="color:#fca5a5;">Server missing</span>
+                                            @endif
+                                        </div>
+                                        <div style="margin-top:4px; display:flex; gap:5px; flex-wrap:wrap;">
+                                            <span class="cfsrv-pill {{ $proxy->auto_reload ? 'cfsrv-pill--blue' : 'cfsrv-pill--muted' }}">
+                                                {{ $proxy->auto_reload ? 'Auto-Reload' : 'Manual Reload' }}
+                                            </span>
+                                            @if ($proxy->route_dns_through_proxy)
+                                                <span class="cfsrv-pill cfsrv-pill--warn">DNS &rarr; Proxy</span>
+                                            @else
+                                                <span class="cfsrv-pill cfsrv-pill--muted">Direct SRV</span>
+                                            @endif
+                                        </div>
+                                    </td>
+                                    <td>
+                                        @if (!$proxy->enabled)
+                                            <span class="cfsrv-pill cfsrv-pill--muted">Disabled</span>
+                                        @elseif ($proxy->last_error)
+                                            <span class="cfsrv-pill cfsrv-pill--err" title="{{ $proxy->last_error }}">Error</span>
+                                            <div style="font-size:11px; color:#fca5a5; margin-top:4px; max-width:210px;">
+                                                {{ \Illuminate\Support\Str::limit($proxy->last_error, 80) }}
+                                            </div>
+                                        @elseif ($proxy->last_synced_at)
+                                            <span class="cfsrv-pill cfsrv-pill--ok">{{ $proxy->entries_count }} servers</span>
+                                            <div style="font-size:11px; color:#94a3b8; margin-top:4px;">
+                                                Synced {{ $proxy->last_synced_at->diffForHumans() }}
+                                            </div>
+                                        @else
+                                            <span class="cfsrv-pill cfsrv-pill--warn">Pending Sync</span>
+                                        @endif
+                                    </td>
+                                    <td>
+                                        <div class="cfsrv-actions-cell">
+                                            <form action="{{ route('admin.extensions.cloudflaresrv.index') }}" method="POST" style="margin:0;">
+                                                {!! csrf_field() !!}
+                                                {!! method_field('PATCH') !!}
+                                                <input type="hidden" name="_action" value="sync_velocity_now">
+                                                <input type="hidden" name="proxy_id" value="{{ $proxy->id }}">
+                                                <button type="submit" class="cfsrv-btn cfsrv-btn--sm cfsrv-btn--info" title="Sync velocity.toml now">
+                                                    <i class="fa fa-refresh"></i> Sync
+                                                </button>
+                                            </form>
+
+                                            <form action="{{ route('admin.extensions.cloudflaresrv.index') }}" method="POST" style="margin:0;">
+                                                {!! csrf_field() !!}
+                                                {!! method_field('PATCH') !!}
+                                                <input type="hidden" name="_action" value="reload_velocity_now">
+                                                <input type="hidden" name="proxy_id" value="{{ $proxy->id }}">
+                                                <button type="submit" class="cfsrv-btn cfsrv-btn--sm cfsrv-btn--warn" title="Send reload command">
+                                                    <i class="fa fa-bolt"></i> Reload
+                                                </button>
+                                            </form>
+
+                                            <form action="{{ route('admin.extensions.cloudflaresrv.index') }}" method="POST" style="margin:0;">
+                                                {!! csrf_field() !!}
+                                                {!! method_field('PATCH') !!}
+                                                <input type="hidden" name="_action" value="toggle_velocity_proxy">
+                                                <input type="hidden" name="proxy_id" value="{{ $proxy->id }}">
+                                                <button type="submit" class="cfsrv-btn cfsrv-btn--sm cfsrv-btn--secondary">
+                                                    {{ $proxy->enabled ? 'Pause' : 'Enable' }}
+                                                </button>
+                                            </form>
+
+                                            <form action="{{ route('admin.extensions.cloudflaresrv.index') }}" method="POST" style="margin:0;" onsubmit="return confirm('Remove this Velocity proxy from Cloudflare SRV sync?');">
+                                                {!! csrf_field() !!}
+                                                {!! method_field('PATCH') !!}
+                                                <input type="hidden" name="_action" value="delete_velocity_proxy">
+                                                <input type="hidden" name="proxy_id" value="{{ $proxy->id }}">
+                                                <button type="submit" class="cfsrv-btn cfsrv-btn--sm cfsrv-btn--danger" title="Remove proxy">
+                                                    <i class="fa fa-trash"></i>
+                                                </button>
+                                            </form>
+                                        </div>
+                                    </td>
+                                </tr>
+                            @empty
+                                <tr>
+                                    <td colspan="3" style="text-align:center; color:#94a3b8; padding:28px;">
+                                        No Velocity proxies linked yet. Select your Velocity server on the left to begin.
+                                    </td>
+                                </tr>
+                            @endforelse
+                        </tbody>
+                    </table>
+                </div>
+            </div>
+        </div>
+
+        {{-- Registered Velocity Routes Table --}}
+        <div class="cfsrv-card">
+            <div class="cfsrv-card-head">
+                <div>
+                    <h3 class="cfsrv-card-title">Auto-Added Velocity Server Routes ({{ $velocityEntries->count() }})</h3>
+                    <p class="cfsrv-card-sub">Live <code>[servers]</code> and <code>[forced-hosts]</code> entries synced from Cloudflare SRV addresses and panel private IPs</p>
+                </div>
+            </div>
+            <div class="cfsrv-table-wrap cfsrv-table-scroll">
+                <table class="cfsrv-table">
+                    <thead>
+                        <tr>
+                            <th>Proxy</th>
+                            <th>Client Server</th>
+                            <th>Velocity Key</th>
+                            <th>Forced Host (SRV Address)</th>
+                            <th>Private IP : Port</th>
+                            <th>Status</th>
+                        </tr>
+                    </thead>
+                    <tbody>
+                        @forelse ($velocityEntries as $entry)
+                            <tr>
+                                <td>{{ $entry->proxy?->name ?? 'Proxy #' . $entry->proxy_id }}</td>
+                                <td>
+                                    @if ($entry->server)
+                                        <a href="{{ route('admin.servers.view', $entry->server->id) }}" style="color:#7dd3fc; font-weight:600; text-decoration:none;">
+                                            {{ $entry->server->name }}
+                                        </a>
+                                        <div style="font-size:11.5px; color:#94a3b8;">
+                                            #{{ $entry->server_id }} &middot; {{ $entry->server->node?->name ?? 'Unknown Node' }}
+                                        </div>
+                                    @else
+                                        <span class="cfsrv-pill cfsrv-pill--err">Deleted #{{ $entry->server_id }}</span>
+                                    @endif
+                                </td>
+                                <td><span class="cfsrv-code">{{ $entry->velocity_key }}</span></td>
+                                <td><span class="cfsrv-code">{{ $entry->forced_host }}</span></td>
+                                <td><span class="cfsrv-code">{{ $entry->backend_address ?: '—' }}</span></td>
+                                <td>
+                                    @if ($entry->last_error)
+                                        <span class="cfsrv-pill cfsrv-pill--err" title="{{ $entry->last_error }}">Error</span>
+                                        <div style="font-size:11px; color:#fca5a5; margin-top:4px; max-width:220px;">
+                                            {{ \Illuminate\Support\Str::limit($entry->last_error, 75) }}
+                                        </div>
+                                    @elseif ($entry->last_synced_at)
+                                        <span class="cfsrv-pill cfsrv-pill--ok">Synced</span>
+                                        <div style="font-size:11px; color:#94a3b8; margin-top:4px;">
+                                            {{ $entry->last_synced_at->diffForHumans() }}
+                                        </div>
+                                    @else
+                                        <span class="cfsrv-pill cfsrv-pill--warn">Pending</span>
+                                    @endif
+                                </td>
+                            </tr>
+                        @empty
+                            <tr>
+                                <td colspan="6" style="text-align:center; color:#94a3b8; padding:26px;">
+                                    No Velocity routes synced yet.
+                                </td>
+                            </tr>
+                        @endforelse
+                    </tbody>
+                </table>
+            </div>
+        </div>
+    </div>
 
     {{-- TAB 3: Managed SRV Records (independent forms, never nested) --}}
     <div class="cfsrv-panel {{ $activeTab === 'records' ? 'is-active' : '' }}" data-cfsrv-panel="records">
@@ -1285,6 +1631,15 @@
                                 <td><span class="cfsrv-code">{{ $record->fqdn }}</span></td>
                                 <td>
                                     <span class="cfsrv-code">{{ $record->priority }} {{ $record->weight }} {{ $record->port }} {{ $record->target }}</span>
+                                    @php $velEntries = $velocityEntriesByServer->get($record->server_id, collect()); @endphp
+                                    @if ($velEntries->isNotEmpty())
+                                        @php $firstVel = $velEntries->first(); @endphp
+                                        <div style="margin-top: 4px; display:flex; gap:5px; align-items:center; flex-wrap:wrap;">
+                                            <span class="cfsrv-pill {{ $firstVel->last_error ? 'cfsrv-pill--err' : 'cfsrv-pill--blue' }}">
+                                                Velocity: {{ $firstVel->backend_address ?: 'Error' }}
+                                            </span>
+                                        </div>
+                                    @endif
                                 </td>
                                 <td>
                                     @if ($record->last_error)
@@ -1502,7 +1857,7 @@
                 panel.classList.toggle('is-active', panel.getAttribute('data-cfsrv-panel') === tabName);
             });
             if (saveBar) {
-                saveBar.style.display = (tabName === 'records' || tabName === 'updates') ? 'none' : 'flex';
+                saveBar.style.display = (tabName === 'velocity' || tabName === 'records' || tabName === 'updates') ? 'none' : 'flex';
             }
             if (tabInput && (tabName === 'config' || tabName === 'routing')) {
                 tabInput.value = tabName;

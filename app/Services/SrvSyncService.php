@@ -9,7 +9,9 @@ use Pterodactyl\BlueprintFramework\Extensions\cloudflaresrv\Models\CloudflareSrv
 use Pterodactyl\BlueprintFramework\Extensions\cloudflaresrv\Models\CloudflareSrvNodeConfig;
 use Pterodactyl\BlueprintFramework\Extensions\cloudflaresrv\Models\CloudflareSrvRecord;
 use Pterodactyl\BlueprintFramework\Extensions\cloudflaresrv\Models\CloudflareSrvSetting;
+use Pterodactyl\BlueprintFramework\Extensions\cloudflaresrv\Models\CloudflareSrvVelocityProxy;
 use Pterodactyl\Models\Egg;
+use Pterodactyl\Models\Node;
 use Pterodactyl\Models\Server;
 use RuntimeException;
 use Throwable;
@@ -19,6 +21,11 @@ class SrvSyncService
     /** @var array<string, array<int, array<string, mixed>>> */
     private array $zoneSrvCache = [];
 
+    /** @var array<int, string> */
+    private array $nodePublicTargetCache = [];
+
+    private bool $deferVelocitySync = false;
+
     public function __construct(
         private CloudflareApiClient $cloudflare,
     ) {
@@ -27,7 +34,7 @@ class SrvSyncService
     /**
      * Reconcile all deployed servers and remove orphaned records for deleted/terminated servers.
      *
-     * @return array{created: int, updated: int, deleted: int, unchanged: int, skipped: int, errors: string[]}
+     * @return array{created: int, updated: int, deleted: int, unchanged: int, skipped: int, errors: string[], velocity?: array<string, mixed>}
      */
     public function reconcileAll(bool $verifyWithCloudflare = false, bool $forceAdopt = false): array
     {
@@ -46,36 +53,52 @@ class SrvSyncService
         }
 
         $this->zoneSrvCache = [];
+        $this->nodePublicTargetCache = [];
+        $this->deferVelocitySync = true;
 
-        // 1. Clean up records whose servers no longer exist.
-        $orphans = CloudflareSrvRecord::query()
-            ->whereNotIn('server_id', Server::query()->select('id'))
-            ->get();
+        try {
+            // 1. Clean up records whose servers no longer exist.
+            $orphans = CloudflareSrvRecord::query()
+                ->whereNotIn('server_id', Server::query()->select('id'))
+                ->get();
 
-        foreach ($orphans as $orphan) {
-            try {
-                $this->deleteRecordModel($orphan, $setting);
-                $summary['deleted']++;
-            } catch (Throwable $e) {
-                $summary['errors'][] = "Orphan server #{$orphan->server_id}: {$e->getMessage()}";
+            foreach ($orphans as $orphan) {
+                try {
+                    $this->deleteRecordModel($orphan, $setting);
+                    $summary['deleted']++;
+                } catch (Throwable $e) {
+                    $summary['errors'][] = "Orphan server #{$orphan->server_id}: {$e->getMessage()}";
+                }
             }
+
+            // 2. Sync all existing servers in chunks.
+            Server::query()
+                ->with(['allocation', 'node', 'egg.nest'])
+                ->chunkById(50, function ($servers) use (&$summary, $verifyWithCloudflare, $forceAdopt) {
+                    foreach ($servers as $server) {
+                        try {
+                            $result = $this->syncServer($server, $verifyWithCloudflare, $forceAdopt);
+                            if (isset($summary[$result])) {
+                                $summary[$result]++;
+                            }
+                        } catch (Throwable $e) {
+                            $summary['errors'][] = "Server #{$server->id} ({$server->name}): {$e->getMessage()}";
+                        }
+                    }
+                });
+        } finally {
+            $this->deferVelocitySync = false;
         }
 
-        // 2. Sync all existing servers in chunks.
-        Server::query()
-            ->with(['allocation', 'node', 'egg.nest'])
-            ->chunkById(50, function ($servers) use (&$summary, $verifyWithCloudflare, $forceAdopt) {
-                foreach ($servers as $server) {
-                    try {
-                        $result = $this->syncServer($server, $verifyWithCloudflare, $forceAdopt);
-                        if (isset($summary[$result])) {
-                            $summary[$result]++;
-                        }
-                    } catch (Throwable $e) {
-                        $summary['errors'][] = "Server #{$server->id} ({$server->name}): {$e->getMessage()}";
-                    }
-                }
-            });
+        try {
+            $velocitySummary = app(VelocitySyncService::class)->syncAllProxies();
+            $summary['velocity'] = $velocitySummary;
+            foreach ($velocitySummary['errors'] ?? [] as $vErr) {
+                $summary['errors'][] = "[Velocity] {$vErr}";
+            }
+        } catch (Throwable $e) {
+            $summary['errors'][] = "[Velocity] {$e->getMessage()}";
+        }
 
         return $summary;
     }
@@ -98,9 +121,12 @@ class SrvSyncService
         if (!$this->isServerEligible($server, $setting)) {
             if ($existing) {
                 $this->deleteRecordModel($existing, $setting);
+                $this->triggerVelocitySyncForServer($server);
 
                 return 'deleted';
             }
+
+            $this->triggerVelocitySyncForServer($server);
 
             return 'skipped';
         }
@@ -109,21 +135,23 @@ class SrvSyncService
         if ($serviceProto === null) {
             if ($existing) {
                 $this->deleteRecordModel($existing, $setting);
+                $this->triggerVelocitySyncForServer($server);
 
                 return 'deleted';
             }
+
+            $this->triggerVelocitySyncForServer($server);
 
             return 'skipped';
         }
 
         [$service, $protocol] = $serviceProto;
         $domain = $this->normalizeDomain((string) $setting->base_domain);
-        $target = $this->resolveTarget($server, $setting);
-        $port = (int) ($server->allocation?->port ?? 0);
+        [$target, $port] = $this->resolveTargetAndPort($server, $setting);
 
         if ($target === null || $port <= 0) {
             $message = $target === null
-                ? 'No valid hostname target could be resolved (set node FQDN, allocation alias, or global target).'
+                ? 'No valid hostname target could be resolved (set node Public IP, target override, node FQDN, allocation alias, or global target).'
                 : 'Server has no primary allocation port.';
 
             if ($existing) {
@@ -152,10 +180,12 @@ class SrvSyncService
             && (int) $existing->priority === $priority
             && (int) $existing->weight === $weight
         ) {
+            $this->triggerVelocitySyncForServer($server);
+
             return 'unchanged';
         }
 
-        return $this->pushToCloudflare(
+        $action = $this->pushToCloudflare(
             server: $server,
             setting: $setting,
             existing: $existing,
@@ -171,6 +201,10 @@ class SrvSyncService
             verifyWithCloudflare: $verifyWithCloudflare,
             adoptUnmanaged: $adoptUnmanaged,
         );
+
+        $this->triggerVelocitySyncForServer($server);
+
+        return $action;
     }
 
     /**
@@ -197,8 +231,7 @@ class SrvSyncService
         $domain = $this->normalizeDomain((string) $setting->base_domain);
         $subdomain = $this->validateCustomSubdomain($rawSubdomain, $setting, $domain, $service, $protocol, $server->id);
 
-        $target = $this->resolveTarget($server, $setting);
-        $port = (int) ($server->allocation?->port ?? 0);
+        [$target, $port] = $this->resolveTargetAndPort($server, $setting);
         if ($target === null || $port <= 0) {
             throw new RuntimeException('Server allocation or target hostname is missing.');
         }
@@ -232,6 +265,8 @@ class SrvSyncService
             forceCustom: true,
         );
 
+        $this->triggerVelocitySyncForServer($server);
+
         return CloudflareSrvRecord::query()->where('server_id', $server->id)->firstOrFail();
     }
 
@@ -255,8 +290,7 @@ class SrvSyncService
         $domain = $this->normalizeDomain((string) $setting->base_domain);
         $existing = CloudflareSrvRecord::query()->where('server_id', $server->id)->first();
 
-        $target = $this->resolveTarget($server, $setting);
-        $port = (int) ($server->allocation?->port ?? 0);
+        [$target, $port] = $this->resolveTargetAndPort($server, $setting);
 
         if ($target === null || $port <= 0) {
             throw new RuntimeException('Server allocation or target hostname is missing.');
@@ -294,6 +328,8 @@ class SrvSyncService
             adoptUnmanaged: $adoptUnmanaged,
         );
 
+        $this->triggerVelocitySyncForServer($server);
+
         return CloudflareSrvRecord::query()->where('server_id', $server->id)->firstOrFail();
     }
 
@@ -304,11 +340,14 @@ class SrvSyncService
     {
         $existing = CloudflareSrvRecord::query()->where('server_id', $serverId)->first();
         if (!$existing) {
+            $this->triggerVelocityRemoveForServerId($serverId);
+
             return false;
         }
 
         $setting = CloudflareSrvSetting::current();
         $this->deleteRecordModel($existing, $setting);
+        $this->triggerVelocityRemoveForServerId($serverId);
 
         return true;
     }
@@ -371,18 +410,88 @@ class SrvSyncService
     }
 
     /**
+     * Resolve the SRV [target, port] pair, honoring optional proxy-routed DNS if explicitly enabled.
+     *
+     * @return array{0: ?string, 1: int}
+     */
+    public function resolveTargetAndPort(Server $server, CloudflareSrvSetting $setting): array
+    {
+        $routingProxy = $this->findRoutingProxyForServer($server);
+        if ($routingProxy && $routingProxy->server) {
+            $routingProxy->server->loadMissing(['allocation', 'node']);
+            $proxyTarget = $this->resolveNodeDirectTarget($routingProxy->server, $setting);
+            $proxyPort = (int) ($routingProxy->server->allocation?->port ?? 0);
+            if ($proxyTarget !== null && $proxyPort > 0) {
+                return [$proxyTarget, $proxyPort];
+            }
+        }
+
+        return [
+            $this->resolveNodeDirectTarget($server, $setting),
+            (int) ($server->allocation?->port ?? 0),
+        ];
+    }
+
+    /**
      * Resolve the SRV target hostname for a server (never returns a raw IP address).
      */
     public function resolveTarget(Server $server, CloudflareSrvSetting $setting): ?string
     {
-        $nodeOverride = CloudflareSrvNodeConfig::query()
-            ->where('node_id', $server->node_id)
-            ->value('target_override');
+        [$target] = $this->resolveTargetAndPort($server, $setting);
 
-        if (!empty($nodeOverride)) {
-            $clean = $this->sanitizeHostname((string) $nodeOverride);
+        return $target;
+    }
+
+    /**
+     * Delete an auto-managed node A/AAAA record from Cloudflare when a node's Public IP is cleared.
+     */
+    public function cleanupNodePublicDnsRecord(CloudflareSrvNodeConfig $nodeConfig, ?CloudflareSrvSetting $setting = null): void
+    {
+        $setting ??= CloudflareSrvSetting::current();
+        $recordId = trim((string) ($nodeConfig->public_dns_record_id ?? ''));
+        if ($recordId === '') {
+            return;
+        }
+
+        $apiToken = $setting->getApiToken();
+        $zoneId = (string) ($setting->zone_id ?? '');
+
+        if (!empty($apiToken) && $zoneId !== '') {
+            try {
+                $this->cloudflare->deleteRecord($apiToken, $zoneId, $recordId);
+            } catch (Throwable $e) {
+                Log::warning('[CloudflareSRV] Failed to delete cleared node public DNS record.', [
+                    'node_id' => $nodeConfig->node_id,
+                    'record_id' => $recordId,
+                    'error' => $e->getMessage(),
+                ]);
+            }
+        }
+
+        $nodeConfig->update([
+            'public_dns_record_id' => null,
+            'public_dns_hostname' => null,
+        ]);
+        unset($this->nodePublicTargetCache[(int) $nodeConfig->node_id]);
+    }
+
+    private function resolveNodeDirectTarget(Server $server, CloudflareSrvSetting $setting): ?string
+    {
+        $nodeConfig = CloudflareSrvNodeConfig::query()
+            ->where('node_id', $server->node_id)
+            ->first();
+
+        if ($nodeConfig && !empty($nodeConfig->target_override)) {
+            $clean = $this->sanitizeHostname((string) $nodeConfig->target_override);
             if ($clean !== null) {
                 return $clean;
+            }
+        }
+
+        if ($nodeConfig && !empty($nodeConfig->public_ip) && $server->node) {
+            $publicTarget = $this->ensureNodePublicTarget($nodeConfig, $server->node, $setting);
+            if ($publicTarget !== null) {
+                return $publicTarget;
             }
         }
 
@@ -395,6 +504,149 @@ class SrvSyncService
             CloudflareSrvSetting::TARGET_MODE_NODE_FQDN => $nodeFqdn ?? $globalTarget ?? $alias,
             default => $alias ?? $nodeFqdn ?? $globalTarget,
         };
+    }
+
+    private function ensureNodePublicTarget(
+        CloudflareSrvNodeConfig $nodeConfig,
+        Node $node,
+        CloudflareSrvSetting $setting
+    ): ?string {
+        $raw = trim((string) $nodeConfig->public_ip);
+        if ($raw === '') {
+            return null;
+        }
+
+        $asHostname = $this->sanitizeHostname($raw);
+        if ($asHostname !== null) {
+            return $asHostname;
+        }
+
+        if (filter_var($raw, FILTER_VALIDATE_IP) === false) {
+            return null;
+        }
+
+        if (isset($this->nodePublicTargetCache[$node->id])) {
+            return $this->nodePublicTargetCache[$node->id];
+        }
+
+        $apiToken = (string) $setting->getApiToken();
+        $zoneId = (string) $setting->zone_id;
+        $domain = $this->normalizeDomain((string) $setting->base_domain);
+        if ($apiToken === '' || $zoneId === '' || $domain === '') {
+            return null;
+        }
+
+        $type = filter_var($raw, FILTER_VALIDATE_IP, FILTER_FLAG_IPV6) !== false ? 'AAAA' : 'A';
+        $fqdn = "node-{$node->id}.{$domain}";
+        $ttl = max(60, (int) $setting->ttl);
+
+        $recordId = trim((string) ($nodeConfig->public_dns_record_id ?? ''));
+        if ($recordId !== '' && strtolower((string) $nodeConfig->public_dns_hostname) === $fqdn) {
+            $remote = $this->cloudflare->getRecord($apiToken, $zoneId, $recordId);
+            if ($remote !== null && strtoupper((string) ($remote['type'] ?? '')) === $type) {
+                $sameIp = strcasecmp((string) ($remote['content'] ?? ''), $raw) === 0;
+                $unproxied = ($remote['proxied'] ?? false) === false;
+                if ($sameIp && $unproxied) {
+                    $this->nodePublicTargetCache[$node->id] = $fqdn;
+
+                    return $fqdn;
+                }
+
+                $updated = $this->cloudflare->updateAddressRecord($apiToken, $zoneId, $recordId, $type, $fqdn, $raw, $ttl, false);
+                if ($updated !== null) {
+                    $this->nodePublicTargetCache[$node->id] = $fqdn;
+
+                    return $fqdn;
+                }
+            }
+        }
+
+        $existing = $this->cloudflare->findAddressRecords($apiToken, $zoneId, $type, $fqdn);
+        if (!empty($existing)) {
+            $first = $existing[0];
+            $matchedId = (string) ($first['id'] ?? '');
+            if ($matchedId !== '') {
+                $sameIp = strcasecmp((string) ($first['content'] ?? ''), $raw) === 0;
+                $unproxied = ($first['proxied'] ?? false) === false;
+                if (!$sameIp || !$unproxied) {
+                    $this->cloudflare->updateAddressRecord($apiToken, $zoneId, $matchedId, $type, $fqdn, $raw, $ttl, false);
+                }
+
+                $nodeConfig->update([
+                    'public_dns_record_id' => $matchedId,
+                    'public_dns_hostname' => $fqdn,
+                ]);
+                $this->nodePublicTargetCache[$node->id] = $fqdn;
+
+                return $fqdn;
+            }
+        }
+
+        $created = $this->cloudflare->createAddressRecord($apiToken, $zoneId, $type, $fqdn, $raw, $ttl, false);
+        $createdId = (string) ($created['id'] ?? '');
+        if ($createdId !== '') {
+            $nodeConfig->update([
+                'public_dns_record_id' => $createdId,
+                'public_dns_hostname' => $fqdn,
+            ]);
+            $this->nodePublicTargetCache[$node->id] = $fqdn;
+
+            return $fqdn;
+        }
+
+        return null;
+    }
+
+    private function findRoutingProxyForServer(Server $server): ?CloudflareSrvVelocityProxy
+    {
+        $proxies = CloudflareSrvVelocityProxy::query()
+            ->with('server')
+            ->where('enabled', true)
+            ->where('route_dns_through_proxy', true)
+            ->get();
+
+        foreach ($proxies as $proxy) {
+            if ((int) $proxy->server_id === (int) $server->id) {
+                return null;
+            }
+            if ($proxy->allowsNodeId($server->node_id)) {
+                return $proxy;
+            }
+        }
+
+        return null;
+    }
+
+    private function triggerVelocitySyncForServer(Server $server): void
+    {
+        if ($this->deferVelocitySync) {
+            return;
+        }
+
+        try {
+            app(VelocitySyncService::class)->syncForServer($server);
+        } catch (Throwable $e) {
+            Log::warning('[CloudflareSRV] Velocity sync after SRV update failed.', [
+                'server_id' => $server->id,
+                'error' => $e->getMessage(),
+            ]);
+        }
+    }
+
+    private function triggerVelocityRemoveForServerId(int $serverId): void
+    {
+        if ($this->deferVelocitySync) {
+            return;
+        }
+
+        try {
+            app(VelocitySyncService::class)->removeForServerId($serverId);
+        } catch (Throwable $e) {
+            Log::warning('[CloudflareSRV] Velocity cleanup after SRV deletion failed.', [
+                'server_id' => $serverId,
+                'error' => $e->getMessage(),
+            ]);
+        }
     }
 
     public function validateCustomSubdomain(

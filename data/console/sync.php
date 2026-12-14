@@ -16,6 +16,18 @@ $this->info(sprintf(
     count($summary['errors'])
 ));
 
+if (!empty($summary['velocity']) && ($summary['velocity']['proxies'] ?? 0) > 0) {
+    $v = $summary['velocity'];
+    $this->info(sprintf(
+        '[CloudflareSRV] Velocity sync: proxies=%d, updated=%d, unchanged=%d, reloaded=%d, servers=%d',
+        $v['proxies'] ?? 0,
+        $v['synced'] ?? 0,
+        $v['unchanged'] ?? 0,
+        $v['reloaded'] ?? 0,
+        $v['servers_registered'] ?? 0
+    ));
+}
+
 foreach ($summary['errors'] as $error) {
     $this->warn(' - ' . $error);
 }

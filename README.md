@@ -36,8 +36,11 @@
   - **Primary Network Allocation**: Displays the Cloudflare SRV domain as the **Primary** allocation at the top of the **Network** tab while marking the underlying `ip:port` allocation as **Fallback**.
   - **Client Subdomain Customization**: Authorized users can set custom subdomains (with length, format, reserved-word, and DNS collision checks) or reset back to the auto-slug.
 - **Flexible Target & Per-Egg Control**
-  - Supports **Allocation IP Alias -> Node FQDN**, **Node FQDN only**, **Global Custom Target**, and **Per-Node Target Overrides**.
+  - Supports **Per-Node Public IP** (with automatic unproxied Cloudflare `A`/`AAAA` record management), **Allocation IP Alias -> Node FQDN**, **Node FQDN only**, **Global Custom Target**, and **Per-Node Target Overrides**.
   - Defaults Minecraft Java eggs to `_minecraft._tcp`, with per-egg enable toggles and custom `_service` / `_protocol` rules.
+- **Velocity Proxy Integration (Local & GRE Edge Wings Nodes)**
+  - Automatically registers multiple client servers behind a panel-hosted Velocity proxy (on your local node or a GRE-tunneled edge Wings node) via Pterodactyl's Wings API.
+  - Syncs each server's dynamic join address into `[forced-hosts]` and its panel private IP & port (or per-node **Local / GRE IP** override) into `[servers]`, preserving manual entries and `try = [...]`, and sends `velocity reload` automatically.
 - **In-Place GitHub Auto-Updater**
   - Check for new releases and apply updates directly from `https://github.com/Hasnain1385/Pterodactyl-CloudflareSRV` via the Admin **Updates** tab or `php artisan cloudflaresrv:update` (with optional daily scheduler auto-update).
 

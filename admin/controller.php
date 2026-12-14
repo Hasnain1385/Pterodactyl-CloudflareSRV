@@ -10,9 +10,12 @@ use Pterodactyl\BlueprintFramework\Extensions\cloudflaresrv\Models\CloudflareSrv
 use Pterodactyl\BlueprintFramework\Extensions\cloudflaresrv\Models\CloudflareSrvNodeConfig;
 use Pterodactyl\BlueprintFramework\Extensions\cloudflaresrv\Models\CloudflareSrvRecord;
 use Pterodactyl\BlueprintFramework\Extensions\cloudflaresrv\Models\CloudflareSrvSetting;
+use Pterodactyl\BlueprintFramework\Extensions\cloudflaresrv\Models\CloudflareSrvVelocityEntry;
+use Pterodactyl\BlueprintFramework\Extensions\cloudflaresrv\Models\CloudflareSrvVelocityProxy;
 use Pterodactyl\BlueprintFramework\Extensions\cloudflaresrv\Services\CloudflareApiClient;
 use Pterodactyl\BlueprintFramework\Extensions\cloudflaresrv\Services\SrvSyncService;
 use Pterodactyl\BlueprintFramework\Extensions\cloudflaresrv\Services\UpdateService;
+use Pterodactyl\BlueprintFramework\Extensions\cloudflaresrv\Services\VelocitySyncService;
 use Pterodactyl\BlueprintFramework\Libraries\ExtensionLibrary\Admin\BlueprintAdminLibrary as BlueprintExtensionLibrary;
 use Pterodactyl\Http\Controllers\Controller;
 use Pterodactyl\Models\Nest;
@@ -29,6 +32,7 @@ class cloudflaresrvExtensionController extends Controller
         private CloudflareApiClient $cloudflare,
         private SrvSyncService $syncService,
         private UpdateService $updateService,
+        private VelocitySyncService $velocitySync,
     ) {
     }
 
@@ -77,12 +81,33 @@ class cloudflaresrvExtensionController extends Controller
             ->count();
 
         $defaultEnabledMap = [];
+        $defaultVelocityEggMap = [];
         foreach ($nests as $nest) {
             foreach ($nest->eggs as $egg) {
                 $egg->setRelation('nest', $nest);
                 $defaultEnabledMap[$egg->id] = $this->syncService->isDefaultMinecraftEgg($egg);
+                $defaultVelocityEggMap[$egg->id] = $this->velocitySync->isDefaultVelocityBackendEgg($egg);
             }
         }
+
+        $velocityProxies = CloudflareSrvVelocityProxy::query()
+            ->with(['server.node', 'server.allocation'])
+            ->withCount('entries')
+            ->orderBy('id')
+            ->get();
+
+        $velocityEntries = CloudflareSrvVelocityEntry::query()
+            ->with(['proxy', 'server.node'])
+            ->orderBy('proxy_id')
+            ->orderBy('velocity_key')
+            ->get();
+
+        $velocityEntriesByServer = $velocityEntries->groupBy('server_id');
+
+        $panelServers = Server::query()
+            ->with(['node', 'allocation', 'egg'])
+            ->orderBy('name')
+            ->get();
 
         $activeTab = (string) $request->query('tab', '');
         if ($activeTab === '') {
@@ -100,9 +125,14 @@ class cloudflaresrvExtensionController extends Controller
             'nests' => $nests,
             'eggConfigs' => $eggConfigs,
             'defaultEnabledMap' => $defaultEnabledMap,
+            'defaultVelocityEggMap' => $defaultVelocityEggMap,
             'nodes' => $nodes,
             'nodeConfigs' => $nodeConfigs,
             'records' => $records,
+            'velocityProxies' => $velocityProxies,
+            'velocityEntries' => $velocityEntries,
+            'velocityEntriesByServer' => $velocityEntriesByServer,
+            'panelServers' => $panelServers,
             'search' => $search,
             'statusFilter' => $statusFilter,
             'activeTab' => $activeTab,
@@ -113,6 +143,8 @@ class cloudflaresrvExtensionController extends Controller
                 'synced' => $syncedRecords,
                 'errors' => $errorRecords,
                 'nodes' => $nodes->count(),
+                'velocity_proxies' => $velocityProxies->where('enabled', true)->count(),
+                'velocity_entries' => $velocityEntries->count(),
             ],
         ]);
     }
@@ -134,6 +166,11 @@ class cloudflaresrvExtensionController extends Controller
             'check_updates' => $this->handleCheckUpdates(),
             'apply_update' => $this->handleApplyUpdate($request),
             'save_updater' => $this->handleSaveUpdater($request),
+            'save_velocity_proxy' => $this->handleSaveVelocityProxy($request),
+            'toggle_velocity_proxy' => $this->handleToggleVelocityProxy($request),
+            'delete_velocity_proxy' => $this->handleDeleteVelocityProxy($request),
+            'sync_velocity_now' => $this->handleSyncVelocityNow($request),
+            'reload_velocity_now' => $this->handleReloadVelocityNow($request),
             default => $this->handleSaveSettings($request),
         };
     }
@@ -223,12 +260,13 @@ class cloudflaresrvExtensionController extends Controller
                         'enabled' => !empty($cfg['enabled']),
                         'service' => substr($eggService, 0, 32),
                         'protocol' => $eggProtocol,
+                        'velocity_enabled' => !empty($cfg['velocity_enabled']),
                     ]
                 );
             }
         }
 
-        // Save per-node target overrides.
+        // Save per-node public IP, local/GRE IP, and target overrides.
         $nodeInputs = $request->input('nodes', []);
         if (is_array($nodeInputs)) {
             foreach ($nodeInputs as $nodeId => $cfg) {
@@ -237,14 +275,49 @@ class cloudflaresrvExtensionController extends Controller
                 }
 
                 $override = rtrim(strtolower(trim((string) ($cfg['target_override'] ?? ''))), '.');
-                CloudflareSrvNodeConfig::query()->updateOrCreate(
+                $publicIp = rtrim(strtolower(trim((string) ($cfg['public_ip'] ?? ''))), '.');
+                $localIp = trim((string) ($cfg['local_ip_override'] ?? ''));
+
+                if ($publicIp !== '') {
+                    $isValidIp = filter_var($publicIp, FILTER_VALIDATE_IP) !== false;
+                    $isValidHost = filter_var($publicIp, FILTER_VALIDATE_DOMAIN, FILTER_FLAG_HOSTNAME) !== false && str_contains($publicIp, '.');
+                    if (!$isValidIp && !$isValidHost) {
+                        return $this->redirectBack('routing')->with(
+                            'error',
+                            "Invalid Node Public IP / Hostname \"{$publicIp}\" for node #{$nodeId}."
+                        );
+                    }
+                }
+
+                if ($localIp !== '' && filter_var($localIp, FILTER_VALIDATE_IP) === false && preg_match('/[\s\/:]/', $localIp)) {
+                    return $this->redirectBack('routing')->with(
+                        'error',
+                        "Invalid Local / GRE IP \"{$localIp}\" for node #{$nodeId}."
+                    );
+                }
+
+                $existingNodeCfg = CloudflareSrvNodeConfig::query()->where('node_id', (int) $nodeId)->first();
+                $nodeConfig = CloudflareSrvNodeConfig::query()->updateOrCreate(
                     ['node_id' => (int) $nodeId],
-                    ['target_override' => $override !== '' ? substr($override, 0, 255) : null]
+                    [
+                        'target_override' => $override !== '' ? substr($override, 0, 255) : null,
+                        'public_ip' => $publicIp !== '' ? substr($publicIp, 0, 255) : null,
+                        'local_ip_override' => $localIp !== '' ? substr($localIp, 0, 64) : null,
+                    ]
                 );
+
+                // Clean up auto-managed Cloudflare A/AAAA record if Public IP was cleared or switched to a hostname.
+                if (
+                    $existingNodeCfg
+                    && !empty($existingNodeCfg->public_dns_record_id)
+                    && ($publicIp === '' || filter_var($publicIp, FILTER_VALIDATE_IP) === false)
+                ) {
+                    $this->syncService->cleanupNodePublicDnsRecord($nodeConfig, $setting);
+                }
             }
         }
 
-        $returnTab = in_array((string) $request->input('_tab', 'config'), ['config', 'routing', 'records'], true)
+        $returnTab = in_array((string) $request->input('_tab', 'config'), ['config', 'routing', 'velocity', 'records'], true)
             ? (string) $request->input('_tab', 'config')
             : 'config';
 
@@ -288,6 +361,16 @@ class cloudflaresrvExtensionController extends Controller
             $summary['unchanged'],
             $summary['skipped']
         );
+
+        if (!empty($summary['velocity']) && ($summary['velocity']['proxies'] ?? 0) > 0) {
+            $v = $summary['velocity'];
+            $message .= sprintf(
+                ' Velocity: %d proxy(s) synced, %d server(s) registered, %d reloaded.',
+                $v['proxies'] ?? 0,
+                $v['servers_registered'] ?? 0,
+                $v['reloaded'] ?? 0
+            );
+        }
 
         if (!empty($summary['errors'])) {
             return $this->redirectBack('records')
@@ -385,6 +468,174 @@ class cloudflaresrvExtensionController extends Controller
         $setting->save();
 
         return $this->redirectBack('updates')->with('success', 'GitHub update settings saved.');
+    }
+
+    private function handleSaveVelocityProxy(Request $request): RedirectResponse
+    {
+        $validated = $request->validate([
+            'server_id' => ['required', 'integer', 'exists:servers,id'],
+            'name' => ['nullable', 'string', 'max:120'],
+            'config_path' => ['nullable', 'string', 'max:255'],
+            'reload_command' => ['nullable', 'string', 'max:255'],
+            'enabled' => ['nullable', 'boolean'],
+            'auto_reload' => ['nullable', 'boolean'],
+            'route_dns_through_proxy' => ['nullable', 'boolean'],
+            'node_ids' => ['nullable', 'array'],
+            'node_ids.*' => ['integer'],
+        ]);
+
+        $server = Server::query()->with('node')->findOrFail((int) $validated['server_id']);
+        $name = trim((string) ($validated['name'] ?? ''));
+        if ($name === '') {
+            $name = $server->name . ' (' . ($server->node?->name ?? 'Node #' . $server->node_id) . ')';
+        }
+
+        $configPath = ltrim(trim((string) ($validated['config_path'] ?? 'velocity.toml')), '/');
+        if ($configPath === '' || str_contains($configPath, '..')) {
+            return $this->redirectBack('velocity')->with('error', 'Invalid Velocity config path.');
+        }
+
+        $reloadCommand = trim((string) ($validated['reload_command'] ?? 'velocity reload'));
+        $nodeIds = array_values(array_unique(array_map('intval', $validated['node_ids'] ?? [])));
+
+        $proxy = CloudflareSrvVelocityProxy::query()->updateOrCreate(
+            ['server_id' => $server->id],
+            [
+                'name' => substr($name, 0, 120),
+                'enabled' => $request->has('enabled') ? $request->boolean('enabled') : true,
+                'config_path' => $configPath,
+                'reload_command' => $reloadCommand !== '' ? $reloadCommand : 'velocity reload',
+                'auto_reload' => $request->has('auto_reload') ? $request->boolean('auto_reload') : true,
+                'route_dns_through_proxy' => $request->boolean('route_dns_through_proxy'),
+                'node_ids_json' => !empty($nodeIds) ? $nodeIds : null,
+            ]
+        );
+
+        try {
+            if ($proxy->enabled) {
+                $res = $this->velocitySync->syncProxy($proxy);
+                $statusMsg = $res['changed']
+                    ? "Saved Velocity proxy '{$proxy->name}' and synced {$res['servers_registered']} server(s)."
+                    : "Saved Velocity proxy '{$proxy->name}' ({$res['servers_registered']} server(s) already up to date).";
+                if ($res['reload_note'] !== '') {
+                    $statusMsg .= ' ' . $res['reload_note'];
+                }
+
+                return $this->redirectBack('velocity')->with('success', $statusMsg);
+            }
+        } catch (Throwable $e) {
+            return $this->redirectBack('velocity')
+                ->with('success', "Saved Velocity proxy '{$proxy->name}'.")
+                ->with('error', 'Initial sync warning: ' . $e->getMessage());
+        }
+
+        return $this->redirectBack('velocity')->with('success', "Saved Velocity proxy '{$proxy->name}'.");
+    }
+
+    private function handleToggleVelocityProxy(Request $request): RedirectResponse
+    {
+        $proxy = CloudflareSrvVelocityProxy::query()->find((int) $request->input('proxy_id'));
+        if (!$proxy) {
+            return $this->redirectBack('velocity')->with('error', 'Velocity proxy not found.');
+        }
+
+        $proxy->enabled = !$proxy->enabled;
+        $proxy->save();
+
+        if ($proxy->enabled) {
+            try {
+                $res = $this->velocitySync->syncProxy($proxy);
+
+                return $this->redirectBack('velocity')->with(
+                    'success',
+                    "Enabled '{$proxy->name}' and synced {$res['servers_registered']} server(s)."
+                );
+            } catch (Throwable $e) {
+                return $this->redirectBack('velocity')
+                    ->with('success', "Enabled '{$proxy->name}'.")
+                    ->with('error', 'Sync failed: ' . $e->getMessage());
+            }
+        }
+
+        return $this->redirectBack('velocity')->with('success', "Disabled Velocity proxy '{$proxy->name}'.");
+    }
+
+    private function handleDeleteVelocityProxy(Request $request): RedirectResponse
+    {
+        $proxy = CloudflareSrvVelocityProxy::query()->find((int) $request->input('proxy_id'));
+        if (!$proxy) {
+            return $this->redirectBack('velocity')->with('error', 'Velocity proxy not found.');
+        }
+
+        $name = $proxy->name;
+        $proxy->delete();
+
+        return $this->redirectBack('velocity')->with('success', "Removed Velocity proxy '{$name}' from Cloudflare SRV sync.");
+    }
+
+    private function handleSyncVelocityNow(Request $request): RedirectResponse
+    {
+        $proxyId = (int) $request->input('proxy_id', 0);
+        if ($proxyId > 0) {
+            $proxy = CloudflareSrvVelocityProxy::query()->find($proxyId);
+            if (!$proxy) {
+                return $this->redirectBack('velocity')->with('error', 'Velocity proxy not found.');
+            }
+
+            try {
+                $res = $this->velocitySync->syncProxy($proxy);
+                $msg = $res['changed']
+                    ? "Synced '{$proxy->name}': {$res['servers_registered']} server(s) written to {$proxy->config_path}."
+                    : "'{$proxy->name}' is already up to date ({$res['servers_registered']} server(s)).";
+                if ($res['reload_note'] !== '') {
+                    $msg .= ' ' . $res['reload_note'];
+                }
+
+                if (!empty($res['errors'])) {
+                    return $this->redirectBack('velocity')
+                        ->with('success', $msg)
+                        ->with('error', 'Some servers skipped: ' . implode(' | ', array_slice($res['errors'], 0, 4)));
+                }
+
+                return $this->redirectBack('velocity')->with('success', $msg);
+            } catch (Throwable $e) {
+                return $this->redirectBack('velocity')->with('error', "Failed to sync '{$proxy->name}': " . $e->getMessage());
+            }
+        }
+
+        $summary = $this->velocitySync->syncAllProxies();
+        $msg = sprintf(
+            'Velocity sync complete: %d proxy(s), %d updated, %d unchanged, %d reloaded, %d server(s) registered.',
+            $summary['proxies'],
+            $summary['synced'],
+            $summary['unchanged'],
+            $summary['reloaded'],
+            $summary['servers_registered']
+        );
+
+        if (!empty($summary['errors'])) {
+            return $this->redirectBack('velocity')
+                ->with('success', $msg)
+                ->with('error', implode(' | ', array_slice($summary['errors'], 0, 4)));
+        }
+
+        return $this->redirectBack('velocity')->with('success', $msg);
+    }
+
+    private function handleReloadVelocityNow(Request $request): RedirectResponse
+    {
+        $proxy = CloudflareSrvVelocityProxy::query()->find((int) $request->input('proxy_id'));
+        if (!$proxy) {
+            return $this->redirectBack('velocity')->with('error', 'Velocity proxy not found.');
+        }
+
+        try {
+            $msg = $this->velocitySync->reloadProxy($proxy);
+
+            return $this->redirectBack('velocity')->with('success', $msg);
+        } catch (Throwable $e) {
+            return $this->redirectBack('velocity')->with('error', "Reload failed for '{$proxy->name}': " . $e->getMessage());
+        }
     }
 
     private function redirectBack(?string $tab = null): RedirectResponse

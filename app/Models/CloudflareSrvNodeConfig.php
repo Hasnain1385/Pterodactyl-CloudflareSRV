@@ -13,6 +13,10 @@ class CloudflareSrvNodeConfig extends Model
     protected $fillable = [
         'node_id',
         'target_override',
+        'public_ip',
+        'public_dns_record_id',
+        'public_dns_hostname',
+        'local_ip_override',
     ];
 
     protected $casts = [

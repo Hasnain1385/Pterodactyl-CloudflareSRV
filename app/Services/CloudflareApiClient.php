@@ -123,6 +123,95 @@ class CloudflareApiClient
     }
 
     /**
+     * Fetch all matching A or AAAA records for an exact FQDN.
+     *
+     * @return array<int, array<string, mixed>>
+     */
+    public function findAddressRecords(string $apiToken, string $zoneId, string $type, string $fqdn): array
+    {
+        $recordType = strtoupper($type) === 'AAAA' ? 'AAAA' : 'A';
+        $response = $this->client($apiToken)->get("/zones/{$zoneId}/dns_records", [
+            'type' => $recordType,
+            'name' => $fqdn,
+            'per_page' => 20,
+        ]);
+
+        $records = $this->unwrap($response->json(), $response->status(), "Failed to query Cloudflare {$recordType} records");
+        if (!is_array($records) || empty($records)) {
+            return [];
+        }
+
+        $matches = [];
+        foreach ($records as $record) {
+            if (is_array($record) && strtolower((string) ($record['name'] ?? '')) === strtolower($fqdn)) {
+                $matches[] = $record;
+            }
+        }
+
+        return $matches;
+    }
+
+    /**
+     * Create an unproxied (DNS-only) A or AAAA record for a Wings node public IP.
+     */
+    public function createAddressRecord(
+        string $apiToken,
+        string $zoneId,
+        string $type,
+        string $fqdn,
+        string $ip,
+        int $ttl = 120,
+        bool $proxied = false
+    ): array {
+        $recordType = strtoupper($type) === 'AAAA' ? 'AAAA' : 'A';
+
+        $response = $this->client($apiToken)->post("/zones/{$zoneId}/dns_records", [
+            'type' => $recordType,
+            'name' => $fqdn,
+            'content' => $ip,
+            'ttl' => $ttl,
+            'proxied' => $proxied,
+        ]);
+
+        return $this->unwrap($response->json(), $response->status(), "Failed to create Cloudflare {$recordType} record");
+    }
+
+    /**
+     * Update an existing A or AAAA record by ID. Returns null if the record ID was not found (404).
+     */
+    public function updateAddressRecord(
+        string $apiToken,
+        string $zoneId,
+        string $recordId,
+        string $type,
+        string $fqdn,
+        string $ip,
+        int $ttl = 120,
+        bool $proxied = false
+    ): ?array {
+        $recordType = strtoupper($type) === 'AAAA' ? 'AAAA' : 'A';
+
+        $response = $this->client($apiToken)->put("/zones/{$zoneId}/dns_records/{$recordId}", [
+            'type' => $recordType,
+            'name' => $fqdn,
+            'content' => $ip,
+            'ttl' => $ttl,
+            'proxied' => $proxied,
+        ]);
+
+        if ($response->status() === 404) {
+            return null;
+        }
+
+        $json = $response->json();
+        if (is_array($json) && $this->isNotFoundError($json)) {
+            return null;
+        }
+
+        return $this->unwrap($json, $response->status(), "Failed to update Cloudflare {$recordType} record");
+    }
+
+    /**
      * Create a Cloudflare SRV record.
      */
     public function createSrvRecord(
