@@ -1342,6 +1342,30 @@
                             </span>
                         </label>
 
+                        <label class="cfsrv-switch-row">
+                            <span>
+                                <span class="cfsrv-switch-title">Clean Default Placeholders (<code>lobby</code>, <code>factions</code>, <code>minigames</code>)</span>
+                                <span class="cfsrv-switch-desc">Removes Velocity's example servers/forced-hosts and sets placeholder <code>try = []</code></span>
+                            </span>
+                            <span class="cfsrv-switch">
+                                <input type="hidden" name="clean_placeholders" value="0">
+                                <input type="checkbox" name="clean_placeholders" value="1" checked>
+                                <span class="cfsrv-switch-slider"></span>
+                            </span>
+                        </label>
+
+                        <label class="cfsrv-switch-row">
+                            <span>
+                                <span class="cfsrv-switch-title">Forward Backend Status &amp; MOTD (<code>[ping-passthrough]</code>)</span>
+                                <span class="cfsrv-switch-desc">Passes real server version, players, MOTD, and icon instead of Velocity's static MOTD</span>
+                            </span>
+                            <span class="cfsrv-switch">
+                                <input type="hidden" name="enable_ping_passthrough" value="0">
+                                <input type="checkbox" name="enable_ping_passthrough" value="1" checked>
+                                <span class="cfsrv-switch-slider"></span>
+                            </span>
+                        </label>
+
                         <button type="submit" class="cfsrv-btn cfsrv-btn--primary" style="margin-top: 6px;">
                             <i class="fa fa-plus-circle"></i> Save &amp; Sync Velocity Proxy
                         </button>
@@ -1397,6 +1421,12 @@
                                                 <span class="cfsrv-pill cfsrv-pill--warn">DNS &rarr; Proxy</span>
                                             @else
                                                 <span class="cfsrv-pill cfsrv-pill--muted">Direct SRV</span>
+                                            @endif
+                                            @if ($proxy->clean_placeholders)
+                                                <span class="cfsrv-pill cfsrv-pill--ok">Clean TOML</span>
+                                            @endif
+                                            @if ($proxy->enable_ping_passthrough)
+                                                <span class="cfsrv-pill cfsrv-pill--blue">Ping Passthrough</span>
                                             @endif
                                         </div>
                                     </td>

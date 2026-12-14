@@ -23,6 +23,7 @@ class CloudflareSrvRecord extends Model
         'priority',
         'weight',
         'cf_record_id',
+        'proxy_host_record_id',
         'is_custom',
         'last_error',
         'last_synced_at',

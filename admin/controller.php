@@ -321,6 +321,14 @@ class cloudflaresrvExtensionController extends Controller
             ? (string) $request->input('_tab', 'config')
             : 'config';
 
+        if ($returnTab === 'routing' && CloudflareSrvVelocityProxy::query()->where('enabled', true)->exists()) {
+            try {
+                $this->velocitySync->syncAllProxies();
+            } catch (Throwable) {
+                // Non-fatal: cron will retry if Wings is temporarily offline.
+            }
+        }
+
         return $this->redirectBack($returnTab)->with('success', 'Cloudflare SRV settings saved successfully.');
     }
 
@@ -480,6 +488,8 @@ class cloudflaresrvExtensionController extends Controller
             'enabled' => ['nullable', 'boolean'],
             'auto_reload' => ['nullable', 'boolean'],
             'route_dns_through_proxy' => ['nullable', 'boolean'],
+            'clean_placeholders' => ['nullable', 'boolean'],
+            'enable_ping_passthrough' => ['nullable', 'boolean'],
             'node_ids' => ['nullable', 'array'],
             'node_ids.*' => ['integer'],
         ]);
@@ -498,6 +508,9 @@ class cloudflaresrvExtensionController extends Controller
         $reloadCommand = trim((string) ($validated['reload_command'] ?? 'velocity reload'));
         $nodeIds = array_values(array_unique(array_map('intval', $validated['node_ids'] ?? [])));
 
+        $existingProxy = CloudflareSrvVelocityProxy::query()->where('server_id', $server->id)->first();
+        $wasRoutingDns = (bool) ($existingProxy?->route_dns_through_proxy ?? false);
+
         $proxy = CloudflareSrvVelocityProxy::query()->updateOrCreate(
             ['server_id' => $server->id],
             [
@@ -507,13 +520,20 @@ class cloudflaresrvExtensionController extends Controller
                 'reload_command' => $reloadCommand !== '' ? $reloadCommand : 'velocity reload',
                 'auto_reload' => $request->has('auto_reload') ? $request->boolean('auto_reload') : true,
                 'route_dns_through_proxy' => $request->boolean('route_dns_through_proxy'),
+                'clean_placeholders' => $request->has('clean_placeholders') ? $request->boolean('clean_placeholders') : true,
+                'enable_ping_passthrough' => $request->has('enable_ping_passthrough') ? $request->boolean('enable_ping_passthrough') : true,
                 'node_ids_json' => !empty($nodeIds) ? $nodeIds : null,
             ]
         );
 
+        $dnsRoutingChanged = ($wasRoutingDns !== ($proxy->enabled && $proxy->route_dns_through_proxy));
+
         try {
             if ($proxy->enabled) {
                 $res = $this->velocitySync->syncProxy($proxy);
+                if ($dnsRoutingChanged) {
+                    $this->syncService->reconcileAll();
+                }
                 $statusMsg = $res['changed']
                     ? "Saved Velocity proxy '{$proxy->name}' and synced {$res['servers_registered']} server(s)."
                     : "Saved Velocity proxy '{$proxy->name}' ({$res['servers_registered']} server(s) already up to date).";
@@ -523,13 +543,22 @@ class cloudflaresrvExtensionController extends Controller
 
                 return $this->redirectBack('velocity')->with('success', $statusMsg);
             }
+
+            $res = $this->velocitySync->purgeProxy($proxy);
+            if ($dnsRoutingChanged) {
+                $this->syncService->reconcileAll();
+            }
+            $statusMsg = "Saved Velocity proxy '{$proxy->name}' (disabled) and removed managed entries from {$proxy->config_path}.";
+            if ($res['reload_note'] !== '') {
+                $statusMsg .= ' ' . $res['reload_note'];
+            }
+
+            return $this->redirectBack('velocity')->with('success', $statusMsg);
         } catch (Throwable $e) {
             return $this->redirectBack('velocity')
                 ->with('success', "Saved Velocity proxy '{$proxy->name}'.")
-                ->with('error', 'Initial sync warning: ' . $e->getMessage());
+                ->with('error', 'Sync warning: ' . $e->getMessage());
         }
-
-        return $this->redirectBack('velocity')->with('success', "Saved Velocity proxy '{$proxy->name}'.");
     }
 
     private function handleToggleVelocityProxy(Request $request): RedirectResponse
@@ -545,6 +574,9 @@ class cloudflaresrvExtensionController extends Controller
         if ($proxy->enabled) {
             try {
                 $res = $this->velocitySync->syncProxy($proxy);
+                if ($proxy->route_dns_through_proxy) {
+                    $this->syncService->reconcileAll();
+                }
 
                 return $this->redirectBack('velocity')->with(
                     'success',
@@ -557,7 +589,25 @@ class cloudflaresrvExtensionController extends Controller
             }
         }
 
-        return $this->redirectBack('velocity')->with('success', "Disabled Velocity proxy '{$proxy->name}'.");
+        $warning = null;
+        try {
+            $res = $this->velocitySync->purgeProxy($proxy);
+            if ($proxy->route_dns_through_proxy) {
+                $this->syncService->reconcileAll();
+            }
+            $msg = "Disabled '{$proxy->name}' and removed managed entries from {$proxy->config_path}.";
+            if ($res['reload_note'] !== '') {
+                $msg .= ' ' . $res['reload_note'];
+            }
+
+            return $this->redirectBack('velocity')->with('success', $msg);
+        } catch (Throwable $e) {
+            $warning = 'Could not clean velocity.toml automatically: ' . $e->getMessage();
+        }
+
+        return $this->redirectBack('velocity')
+            ->with('success', "Disabled Velocity proxy '{$proxy->name}'.")
+            ->with('error', $warning);
     }
 
     private function handleDeleteVelocityProxy(Request $request): RedirectResponse
@@ -568,9 +618,31 @@ class cloudflaresrvExtensionController extends Controller
         }
 
         $name = $proxy->name;
+        $wasRoutingDns = (bool) $proxy->route_dns_through_proxy;
+        $warning = null;
+
+        try {
+            $this->velocitySync->purgeProxy($proxy);
+        } catch (Throwable $e) {
+            $warning = 'Removed proxy from panel, but could not clean velocity.toml via Wings: ' . $e->getMessage();
+        }
+
         $proxy->delete();
 
-        return $this->redirectBack('velocity')->with('success', "Removed Velocity proxy '{$name}' from Cloudflare SRV sync.");
+        if ($wasRoutingDns) {
+            try {
+                $this->syncService->reconcileAll();
+            } catch (Throwable) {
+                // Non-fatal; cron will reconcile DNS.
+            }
+        }
+
+        $redirect = $this->redirectBack('velocity')->with('success', "Removed Velocity proxy '{$name}' and cleaned its managed entries.");
+        if ($warning !== null) {
+            $redirect->with('error', $warning);
+        }
+
+        return $redirect;
     }
 
     private function handleSyncVelocityNow(Request $request): RedirectResponse

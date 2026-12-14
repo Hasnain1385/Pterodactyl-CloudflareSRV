@@ -147,6 +147,10 @@ class VelocitySyncService
      */
     public function syncProxy(CloudflareSrvVelocityProxy $proxy): array
     {
+        if (!$proxy->enabled) {
+            return $this->purgeProxy($proxy);
+        }
+
         return $this->withProxyLock($proxy->id, function () use ($proxy): array {
             $proxy->loadMissing(['server.node', 'server.allocation']);
             $proxyServer = $proxy->server;
@@ -257,7 +261,9 @@ class VelocitySyncService
                 $desiredServers,
                 $desiredForcedHosts,
                 $staleKeys,
-                $staleHosts
+                $staleHosts,
+                cleanPlaceholders: (bool) $proxy->clean_placeholders,
+                enablePingPassthrough: (bool) $proxy->enable_ping_passthrough
             );
 
             $reloaded = false;
@@ -324,6 +330,71 @@ class VelocitySyncService
                 'reload_note' => $reloadNote,
                 'servers_registered' => count($activeServerRecords),
                 'errors' => $entryErrors,
+            ];
+        });
+    }
+
+    /**
+     * Remove all plugin-managed entries from a Velocity proxy's velocity.toml and reload if running.
+     *
+     * @return array{changed: bool, reloaded: bool, reload_note: string, servers_registered: int, errors: string[]}
+     */
+    public function purgeProxy(CloudflareSrvVelocityProxy $proxy): array
+    {
+        return $this->withProxyLock($proxy->id, function () use ($proxy): array {
+            $proxy->loadMissing('server');
+            $proxyServer = $proxy->server;
+
+            $existingEntries = CloudflareSrvVelocityEntry::query()
+                ->where('proxy_id', $proxy->id)
+                ->get();
+
+            $staleKeys = $existingEntries->pluck('velocity_key')->filter()->all();
+            $staleHosts = $existingEntries->pluck('forced_host')->filter()->all();
+
+            $changed = false;
+            $reloaded = false;
+            $reloadNote = '';
+
+            if ($proxyServer) {
+                $configPath = ltrim(trim((string) ($proxy->config_path ?: 'velocity.toml')), '/');
+                if ($configPath === '') {
+                    $configPath = 'velocity.toml';
+                }
+
+                /** @var DaemonFileRepository $fileRepo */
+                $fileRepo = app(DaemonFileRepository::class);
+                $currentToml = $fileRepo->setServer($proxyServer)->getContent($configPath);
+
+                $patched = $this->toml->patchConfig(
+                    $currentToml,
+                    [],
+                    [],
+                    $staleKeys,
+                    $staleHosts
+                );
+
+                $changed = $patched['changed'];
+                if ($changed) {
+                    $fileRepo->setServer($proxyServer)->putContent($configPath, $patched['content']);
+                    if ($proxy->auto_reload && trim((string) $proxy->reload_command) !== '') {
+                        [$reloaded, $reloadNote] = $this->tryReloadProxyServer($proxyServer, (string) $proxy->reload_command);
+                    }
+                }
+            }
+
+            CloudflareSrvVelocityEntry::query()->where('proxy_id', $proxy->id)->delete();
+            $proxy->update([
+                'last_synced_at' => now(),
+                'last_error' => null,
+            ]);
+
+            return [
+                'changed' => $changed,
+                'reloaded' => $reloaded,
+                'reload_note' => $reloadNote,
+                'servers_registered' => 0,
+                'errors' => [],
             ];
         });
     }
@@ -416,6 +487,18 @@ class VelocitySyncService
         return false;
     }
 
+    public function isEggEnabledForVelocity(Server $server, ?CloudflareSrvEggConfig $eggConfig = null): bool
+    {
+        $eggConfig ??= CloudflareSrvEggConfig::query()->where('egg_id', $server->egg_id)->first();
+        if ($eggConfig) {
+            return (bool) $eggConfig->velocity_enabled;
+        }
+
+        $server->loadMissing('egg.nest');
+
+        return $this->isDefaultVelocityBackendEgg($server->egg);
+    }
+
     /**
      * @param  int[]  $allProxyServerIds
      */
@@ -445,11 +528,7 @@ class VelocitySyncService
             return false;
         }
 
-        if ($eggConfig) {
-            return (bool) $eggConfig->velocity_enabled;
-        }
-
-        return $this->isDefaultVelocityBackendEgg($server->egg);
+        return $this->isEggEnabledForVelocity($server, $eggConfig);
     }
 
     /**

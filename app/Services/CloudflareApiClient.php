@@ -123,13 +123,13 @@ class CloudflareApiClient
     }
 
     /**
-     * Fetch all matching A or AAAA records for an exact FQDN.
+     * Fetch all matching A, AAAA, or CNAME records for an exact FQDN.
      *
      * @return array<int, array<string, mixed>>
      */
     public function findAddressRecords(string $apiToken, string $zoneId, string $type, string $fqdn): array
     {
-        $recordType = strtoupper($type) === 'AAAA' ? 'AAAA' : 'A';
+        $recordType = $this->normalizeHostRecordType($type);
         $response = $this->client($apiToken)->get("/zones/{$zoneId}/dns_records", [
             'type' => $recordType,
             'name' => $fqdn,
@@ -152,23 +152,23 @@ class CloudflareApiClient
     }
 
     /**
-     * Create an unproxied (DNS-only) A or AAAA record for a Wings node public IP.
+     * Create an unproxied (DNS-only) A, AAAA, or CNAME record.
      */
     public function createAddressRecord(
         string $apiToken,
         string $zoneId,
         string $type,
         string $fqdn,
-        string $ip,
+        string $content,
         int $ttl = 120,
         bool $proxied = false
     ): array {
-        $recordType = strtoupper($type) === 'AAAA' ? 'AAAA' : 'A';
+        $recordType = $this->normalizeHostRecordType($type);
 
         $response = $this->client($apiToken)->post("/zones/{$zoneId}/dns_records", [
             'type' => $recordType,
             'name' => $fqdn,
-            'content' => $ip,
+            'content' => $content,
             'ttl' => $ttl,
             'proxied' => $proxied,
         ]);
@@ -177,7 +177,7 @@ class CloudflareApiClient
     }
 
     /**
-     * Update an existing A or AAAA record by ID. Returns null if the record ID was not found (404).
+     * Update an existing A, AAAA, or CNAME record by ID. Returns null if the record ID was not found (404).
      */
     public function updateAddressRecord(
         string $apiToken,
@@ -185,16 +185,16 @@ class CloudflareApiClient
         string $recordId,
         string $type,
         string $fqdn,
-        string $ip,
+        string $content,
         int $ttl = 120,
         bool $proxied = false
     ): ?array {
-        $recordType = strtoupper($type) === 'AAAA' ? 'AAAA' : 'A';
+        $recordType = $this->normalizeHostRecordType($type);
 
         $response = $this->client($apiToken)->put("/zones/{$zoneId}/dns_records/{$recordId}", [
             'type' => $recordType,
             'name' => $fqdn,
-            'content' => $ip,
+            'content' => $content,
             'ttl' => $ttl,
             'proxied' => $proxied,
         ]);
@@ -209,6 +209,15 @@ class CloudflareApiClient
         }
 
         return $this->unwrap($json, $response->status(), "Failed to update Cloudflare {$recordType} record");
+    }
+
+    private function normalizeHostRecordType(string $type): string
+    {
+        return match (strtoupper(trim($type))) {
+            'AAAA' => 'AAAA',
+            'CNAME' => 'CNAME',
+            default => 'A',
+        };
     }
 
     /**

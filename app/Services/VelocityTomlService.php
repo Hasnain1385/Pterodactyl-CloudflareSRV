@@ -22,22 +22,35 @@ class VelocityTomlService
         array $desiredServers,
         array $desiredForcedHosts,
         array $staleServerKeys = [],
-        array $staleForcedHosts = []
+        array $staleForcedHosts = [],
+        bool $cleanPlaceholders = false,
+        bool $enablePingPassthrough = false
     ): array {
         $eol = str_contains($tomlContent, "\r\n") ? "\r\n" : "\n";
         $normalized = str_replace(["\r\n", "\r"], "\n", $tomlContent);
         $lines = $normalized === '' ? [] : explode("\n", $normalized);
 
-        $serverRemoveKeys = $this->buildLowerKeySet(array_merge(array_keys($desiredServers), $staleServerKeys));
+        $placeholderServerKeys = $cleanPlaceholders ? ['lobby', 'factions', 'minigames'] : [];
+        $placeholderForcedHosts = $cleanPlaceholders ? ['lobby.example.com', 'factions.example.com', 'minigames.example.com'] : [];
+
+        $serverRemoveKeys = $this->buildLowerKeySet(array_merge(array_keys($desiredServers), $staleServerKeys, $placeholderServerKeys));
         unset($serverRemoveKeys['try']);
 
-        $forcedHostRemoveKeys = $this->buildLowerKeySet(array_merge(array_keys($desiredForcedHosts), $staleForcedHosts));
+        $forcedHostRemoveKeys = $this->buildLowerKeySet(array_merge(array_keys($desiredForcedHosts), $staleForcedHosts, $placeholderForcedHosts));
 
         $serverManagedLines = $this->buildServerManagedBlock($desiredServers);
         $forcedManagedLines = $this->buildForcedHostManagedBlock($desiredForcedHosts);
 
         $lines = $this->patchSection($lines, 'servers', $serverRemoveKeys, $serverManagedLines, insertBeforeKeys: ['try']);
+        if ($cleanPlaceholders) {
+            $lines = $this->cleanPlaceholderTryList($lines, $placeholderServerKeys);
+        }
+
         $lines = $this->patchSection($lines, 'forced-hosts', $forcedHostRemoveKeys, $forcedManagedLines);
+
+        if ($enablePingPassthrough) {
+            $lines = $this->enablePingPassthroughConfig($lines);
+        }
 
         $updated = implode($eol, $lines);
         if ($updated !== '' && !str_ends_with($updated, $eol)) {
@@ -212,6 +225,15 @@ class VelocityTomlService
     private function insertManagedBlock(array $bodyLines, array $managedBlockLines, array $insertBeforeKeys): array
     {
         if (empty($managedBlockLines)) {
+            $hadTrailingBlank = false;
+            while (!empty($bodyLines) && trim((string) end($bodyLines)) === '') {
+                array_pop($bodyLines);
+                $hadTrailingBlank = true;
+            }
+            if ($hadTrailingBlank && !empty($bodyLines)) {
+                $bodyLines[] = '';
+            }
+
             return $bodyLines;
         }
 
@@ -252,10 +274,11 @@ class VelocityTomlService
             return $merged;
         }
 
-        // Preserve trailing blank lines after the managed block so the next [section] keeps spacing.
-        $trailingBlanks = [];
+        // Preserve a single trailing blank line separator if the section previously had trailing spacing.
+        $hadTrailingBlank = false;
         while (!empty($bodyLines) && trim((string) end($bodyLines)) === '') {
-            $trailingBlanks[] = array_pop($bodyLines);
+            array_pop($bodyLines);
+            $hadTrailingBlank = true;
         }
 
         $merged = $bodyLines;
@@ -265,8 +288,8 @@ class VelocityTomlService
         foreach ($managedBlockLines as $line) {
             $merged[] = $line;
         }
-        foreach (array_reverse($trailingBlanks) as $blank) {
-            $merged[] = $blank;
+        if ($hadTrailingBlank) {
+            $merged[] = '';
         }
 
         return $merged;
@@ -456,5 +479,122 @@ class VelocityTomlService
         }
 
         return $set;
+    }
+
+    /**
+     * Reset `try = [...]` inside [servers] to `try = []` if it only references default placeholders.
+     *
+     * @param  string[]  $lines
+     * @param  string[]  $placeholderKeys
+     * @return string[]
+     */
+    private function cleanPlaceholderTryList(array $lines, array $placeholderKeys): array
+    {
+        [$startIdx, $endIdx] = $this->locateSectionRange($lines, 'servers');
+        if ($startIdx === null) {
+            return $lines;
+        }
+
+        $placeholderSet = $this->buildLowerKeySet($placeholderKeys);
+
+        for ($i = $startIdx + 1; $i <= $endIdx; $i++) {
+            $key = $this->extractAssignmentKey($lines[$i]);
+            if ($key === null || strtolower($key) !== 'try') {
+                continue;
+            }
+
+            // Collect full single or multi-line array expression.
+            $endLine = $i;
+            $balance = $this->bracketDelta($lines[$i]);
+            $collected = [$this->stripInlineComment($lines[$i])];
+
+            while ($balance > 0 && $endLine < $endIdx) {
+                $endLine++;
+                $balance += $this->bracketDelta($lines[$endLine]);
+                $collected[] = $this->stripInlineComment($lines[$endLine]);
+            }
+
+            $expr = implode(' ', $collected);
+            if (!preg_match('/\[(.*)\]/s', $expr, $m)) {
+                break;
+            }
+
+            $itemsRaw = trim($m[1]);
+            $allPlaceholders = true;
+            if ($itemsRaw !== '') {
+                preg_match_all('/"([^"]+)"|\'([^\']+)\'/', $itemsRaw, $matches);
+                $items = array_filter(array_merge($matches[1], $matches[2]), static fn ($v): bool => $v !== '');
+                if (empty($items)) {
+                    $allPlaceholders = false;
+                } else {
+                    foreach ($items as $item) {
+                        if (!isset($placeholderSet[strtolower(trim($item))])) {
+                            $allPlaceholders = false;
+                            break;
+                        }
+                    }
+                }
+            }
+
+            if ($allPlaceholders) {
+                preg_match('/^(\s*)/', $lines[$i], $indentMatch);
+                $indent = $indentMatch[1] ?? '';
+                $replacement = [$indent . 'try = []'];
+
+                return array_merge(
+                    array_slice($lines, 0, $i),
+                    $replacement,
+                    array_slice($lines, $endLine + 1)
+                );
+            }
+
+            break;
+        }
+
+        return $lines;
+    }
+
+    /**
+     * Enable Velocity ping-passthrough so added backend servers display their own MOTD/player count/status.
+     *
+     * @param  string[]  $lines
+     * @return string[]
+     */
+    private function enablePingPassthroughConfig(array $lines): array
+    {
+        [$startIdx, $endIdx] = $this->locateSectionRange($lines, 'ping-passthrough');
+        if ($startIdx !== null) {
+            $enableKeys = ['version' => true, 'players' => true, 'description' => true, 'favicon' => true];
+            for ($i = $startIdx + 1; $i <= $endIdx; $i++) {
+                $key = $this->extractAssignmentKey($lines[$i]);
+                if ($key === null || !isset($enableKeys[strtolower($key)])) {
+                    continue;
+                }
+
+                if (preg_match('/^(\s*[A-Za-z0-9_-]+\s*=\s*)false(\s*(?:#.*)?)$/i', $lines[$i], $m)) {
+                    $lines[$i] = $m[1] . 'true' . $m[2];
+                }
+            }
+
+            return $lines;
+        }
+
+        // Legacy Velocity 3.x top-level key fallback (`ping-passthrough = "DISABLED"`).
+        foreach ($lines as $idx => $line) {
+            $section = $this->parseSectionHeader($line);
+            if ($section !== null) {
+                break;
+            }
+
+            $key = $this->extractAssignmentKey($line);
+            if ($key !== null && strtolower($key) === 'ping-passthrough') {
+                if (preg_match('/^(\s*ping-passthrough\s*=\s*)["\']disabled["\'](\s*(?:#.*)?)$/i', $line, $m)) {
+                    $lines[$idx] = $m[1] . '"ALL"' . $m[2];
+                }
+                break;
+            }
+        }
+
+        return $lines;
     }
 }

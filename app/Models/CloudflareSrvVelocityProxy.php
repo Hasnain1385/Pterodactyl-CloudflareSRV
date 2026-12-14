@@ -19,6 +19,8 @@ class CloudflareSrvVelocityProxy extends Model
         'reload_command',
         'auto_reload',
         'route_dns_through_proxy',
+        'clean_placeholders',
+        'enable_ping_passthrough',
         'node_ids_json',
         'last_synced_at',
         'last_error',
@@ -29,6 +31,8 @@ class CloudflareSrvVelocityProxy extends Model
         'server_id' => 'integer',
         'auto_reload' => 'boolean',
         'route_dns_through_proxy' => 'boolean',
+        'clean_placeholders' => 'boolean',
+        'enable_ping_passthrough' => 'boolean',
         'node_ids_json' => 'array',
         'last_synced_at' => 'datetime',
     ];
