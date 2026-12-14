@@ -22,6 +22,7 @@ class CloudflareSrvVelocityProxy extends Model
         'name',
         'enabled',
         'server_id',
+        'proxy_target',
         'config_path',
         'reload_command',
         'auto_reload',

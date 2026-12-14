@@ -1278,9 +1278,16 @@
                             <p class="cfsrv-help">If you select an already-linked server, saving updates its configuration.</p>
                         </div>
 
-                        <div class="cfsrv-field">
-                            <label class="cfsrv-label" for="velocity_name">Display Label (Optional)</label>
-                            <input type="text" id="velocity_name" name="name" class="cfsrv-input" placeholder="e.g. Edge Velocity Proxy">
+                        <div class="cfsrv-row-2 cfsrv-field">
+                            <div>
+                                <label class="cfsrv-label" for="velocity_name">Display Label (Optional)</label>
+                                <input type="text" id="velocity_name" name="name" class="cfsrv-input" placeholder="e.g. Edge Velocity Proxy">
+                            </div>
+                            <div>
+                                <label class="cfsrv-label" for="velocity_proxy_target">Velocity Proxy SRV Target (Optional)</label>
+                                <input type="text" id="velocity_proxy_target" name="proxy_target" class="cfsrv-input" placeholder="e.g. node2.sastahost.qzz.io">
+                                <p class="cfsrv-help">Used as the Cloudflare SRV target when routing client SRV records through this proxy (defaults to the proxy's Wings node target).</p>
+                            </div>
                         </div>
 
                         <div class="cfsrv-row-2 cfsrv-field">
@@ -1333,7 +1340,7 @@
                         <label class="cfsrv-switch-row">
                             <span>
                                 <span class="cfsrv-switch-title">Point Client SRV Records Through Proxy (Optional)</span>
-                                <span class="cfsrv-switch-desc">Uses 1 shared <code>*.{{ $setting->base_domain ?: 'yourdomain.com' }}</code> wildcard + 1 SRV per server so Velocity <code>[forced-hosts]</code> matches with no per-client CNAMEs</span>
+                                <span class="cfsrv-switch-desc">Points client SRV records to this Velocity proxy's target address &amp; port (while Direct SRV uses each server's own hosting node)</span>
                             </span>
                             <span class="cfsrv-switch">
                                 <input type="hidden" name="route_dns_through_proxy" value="0">
@@ -1441,7 +1448,9 @@
                                                 {{ $proxy->auto_reload ? 'Auto-Reload' : 'Manual Reload' }}
                                             </span>
                                             @if ($proxy->route_dns_through_proxy)
-                                                <span class="cfsrv-pill cfsrv-pill--warn">DNS &rarr; Proxy</span>
+                                                <span class="cfsrv-pill cfsrv-pill--warn">
+                                                    DNS &rarr; {{ $proxy->proxy_target ?: ($proxy->server?->node?->fqdn ?: 'Proxy') }}
+                                                </span>
                                             @else
                                                 <span class="cfsrv-pill cfsrv-pill--muted">Direct SRV</span>
                                             @endif

@@ -483,6 +483,7 @@ class cloudflaresrvExtensionController extends Controller
         $validated = $request->validate([
             'server_id' => ['required', 'integer', 'exists:servers,id'],
             'name' => ['nullable', 'string', 'max:120'],
+            'proxy_target' => ['nullable', 'string', 'max:255'],
             'config_path' => ['nullable', 'string', 'max:255'],
             'reload_command' => ['nullable', 'string', 'max:255'],
             'enabled' => ['nullable', 'boolean'],
@@ -502,6 +503,18 @@ class cloudflaresrvExtensionController extends Controller
             $name = $server->name . ' (' . ($server->node?->name ?? 'Node #' . $server->node_id) . ')';
         }
 
+        $proxyTarget = rtrim(strtolower(trim((string) ($validated['proxy_target'] ?? ''))), '.');
+        if ($proxyTarget !== '') {
+            $isValidIp = filter_var($proxyTarget, FILTER_VALIDATE_IP) !== false;
+            $isValidHost = filter_var($proxyTarget, FILTER_VALIDATE_DOMAIN, FILTER_FLAG_HOSTNAME) !== false && str_contains($proxyTarget, '.');
+            if (!$isValidIp && !$isValidHost) {
+                return $this->redirectBack('velocity')->with(
+                    'error',
+                    "Invalid Velocity Proxy Target \"{$proxyTarget}\". Enter a valid hostname (e.g. node2.sastahost.qzz.io) or public IP."
+                );
+            }
+        }
+
         $configPath = ltrim(trim((string) ($validated['config_path'] ?? 'velocity.toml')), '/');
         if ($configPath === '' || str_contains($configPath, '..')) {
             return $this->redirectBack('velocity')->with('error', 'Invalid Velocity config path.');
@@ -512,11 +525,13 @@ class cloudflaresrvExtensionController extends Controller
 
         $existingProxy = CloudflareSrvVelocityProxy::query()->where('server_id', $server->id)->first();
         $wasRoutingDns = (bool) ($existingProxy?->route_dns_through_proxy ?? false);
+        $prevProxyTarget = (string) ($existingProxy?->proxy_target ?? '');
 
         $proxy = CloudflareSrvVelocityProxy::query()->updateOrCreate(
             ['server_id' => $server->id],
             [
                 'name' => substr($name, 0, 120),
+                'proxy_target' => $proxyTarget !== '' ? substr($proxyTarget, 0, 255) : null,
                 'enabled' => $request->has('enabled') ? $request->boolean('enabled') : true,
                 'config_path' => $configPath,
                 'reload_command' => $reloadCommand !== '' ? $reloadCommand : 'velocity reload',
@@ -530,7 +545,8 @@ class cloudflaresrvExtensionController extends Controller
             ]
         );
 
-        $dnsRoutingChanged = ($wasRoutingDns !== ($proxy->enabled && $proxy->route_dns_through_proxy));
+        $dnsRoutingChanged = ($wasRoutingDns !== ($proxy->enabled && $proxy->route_dns_through_proxy))
+            || ($proxy->enabled && $proxy->route_dns_through_proxy && strcasecmp($prevProxyTarget, (string) ($proxy->proxy_target ?? '')) !== 0);
 
         try {
             if ($proxy->enabled) {
