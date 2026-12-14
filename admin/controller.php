@@ -490,6 +490,8 @@ class cloudflaresrvExtensionController extends Controller
             'route_dns_through_proxy' => ['nullable', 'boolean'],
             'clean_placeholders' => ['nullable', 'boolean'],
             'enable_ping_passthrough' => ['nullable', 'boolean'],
+            'forwarding_mode' => ['nullable', 'in:none,legacy,bungeeguard,modern'],
+            'auto_configure_backends' => ['nullable', 'boolean'],
             'node_ids' => ['nullable', 'array'],
             'node_ids.*' => ['integer'],
         ]);
@@ -522,6 +524,8 @@ class cloudflaresrvExtensionController extends Controller
                 'route_dns_through_proxy' => $request->boolean('route_dns_through_proxy'),
                 'clean_placeholders' => $request->has('clean_placeholders') ? $request->boolean('clean_placeholders') : true,
                 'enable_ping_passthrough' => $request->has('enable_ping_passthrough') ? $request->boolean('enable_ping_passthrough') : true,
+                'forwarding_mode' => (string) ($validated['forwarding_mode'] ?? CloudflareSrvVelocityProxy::FORWARDING_MODERN),
+                'auto_configure_backends' => $request->has('auto_configure_backends') ? $request->boolean('auto_configure_backends') : true,
                 'node_ids_json' => !empty($nodeIds) ? $nodeIds : null,
             ]
         );
@@ -530,8 +534,11 @@ class cloudflaresrvExtensionController extends Controller
 
         try {
             if ($proxy->enabled) {
-                $res = $this->velocitySync->syncProxy($proxy);
+                $res = $this->velocitySync->syncProxy($proxy, true);
                 if ($dnsRoutingChanged) {
+                    if (!$proxy->route_dns_through_proxy) {
+                        $this->syncService->cleanupProxyWildcardDnsRecord($proxy);
+                    }
                     $this->syncService->reconcileAll();
                 }
                 $statusMsg = $res['changed']
@@ -545,6 +552,7 @@ class cloudflaresrvExtensionController extends Controller
             }
 
             $res = $this->velocitySync->purgeProxy($proxy);
+            $this->syncService->cleanupProxyWildcardDnsRecord($proxy);
             if ($dnsRoutingChanged) {
                 $this->syncService->reconcileAll();
             }
@@ -592,6 +600,7 @@ class cloudflaresrvExtensionController extends Controller
         $warning = null;
         try {
             $res = $this->velocitySync->purgeProxy($proxy);
+            $this->syncService->cleanupProxyWildcardDnsRecord($proxy);
             if ($proxy->route_dns_through_proxy) {
                 $this->syncService->reconcileAll();
             }
@@ -627,6 +636,7 @@ class cloudflaresrvExtensionController extends Controller
             $warning = 'Removed proxy from panel, but could not clean velocity.toml via Wings: ' . $e->getMessage();
         }
 
+        $this->syncService->cleanupProxyWildcardDnsRecord($proxy);
         $proxy->delete();
 
         if ($wasRoutingDns) {
@@ -655,7 +665,7 @@ class cloudflaresrvExtensionController extends Controller
             }
 
             try {
-                $res = $this->velocitySync->syncProxy($proxy);
+                $res = $this->velocitySync->syncProxy($proxy, true);
                 $msg = $res['changed']
                     ? "Synced '{$proxy->name}': {$res['servers_registered']} server(s) written to {$proxy->config_path}."
                     : "'{$proxy->name}' is already up to date ({$res['servers_registered']} server(s)).";
@@ -675,7 +685,7 @@ class cloudflaresrvExtensionController extends Controller
             }
         }
 
-        $summary = $this->velocitySync->syncAllProxies();
+        $summary = $this->velocitySync->syncAllProxies(true);
         $msg = sprintf(
             'Velocity sync complete: %d proxy(s), %d updated, %d unchanged, %d reloaded, %d server(s) registered.',
             $summary['proxies'],

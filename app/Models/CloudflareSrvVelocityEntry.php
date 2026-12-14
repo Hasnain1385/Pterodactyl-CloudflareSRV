@@ -16,6 +16,8 @@ class CloudflareSrvVelocityEntry extends Model
         'velocity_key',
         'forced_host',
         'backend_address',
+        'forwarding_hash',
+        'forwarding_status',
         'last_synced_at',
         'last_error',
     ];

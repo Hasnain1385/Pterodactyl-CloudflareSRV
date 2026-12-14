@@ -1333,7 +1333,7 @@
                         <label class="cfsrv-switch-row">
                             <span>
                                 <span class="cfsrv-switch-title">Point Client SRV Records Through Proxy (Optional)</span>
-                                <span class="cfsrv-switch-desc">Keep OFF so client SRV records point directly to each server's own Wings node Public IP &amp; port</span>
+                                <span class="cfsrv-switch-desc">Uses 1 shared <code>*.{{ $setting->base_domain ?: 'yourdomain.com' }}</code> wildcard + 1 SRV per server so Velocity <code>[forced-hosts]</code> matches with no per-client CNAMEs</span>
                             </span>
                             <span class="cfsrv-switch">
                                 <input type="hidden" name="route_dns_through_proxy" value="0">
@@ -1362,6 +1362,29 @@
                             <span class="cfsrv-switch">
                                 <input type="hidden" name="enable_ping_passthrough" value="0">
                                 <input type="checkbox" name="enable_ping_passthrough" value="1" checked>
+                                <span class="cfsrv-switch-slider"></span>
+                            </span>
+                        </label>
+
+                        <div class="cfsrv-field" style="margin-top: 12px;">
+                            <label class="cfsrv-label" for="velocity_forwarding_mode">Real Player IP Forwarding Mode</label>
+                            <select id="velocity_forwarding_mode" name="forwarding_mode" class="cfsrv-select">
+                                <option value="modern" selected>modern (Recommended — Paper/Purpur/Folia 1.13+ with forwarding.secret)</option>
+                                <option value="legacy">legacy (BungeeCord mode — Spigot/older MC)</option>
+                                <option value="bungeeguard">bungeeguard (BungeeGuard token)</option>
+                                <option value="none">none (Disabled)</option>
+                            </select>
+                            <p class="cfsrv-help">Sets <code>player-info-forwarding-mode</code> in <code>velocity.toml</code> so backend servers see real player IPs and UUIDs.</p>
+                        </div>
+
+                        <label class="cfsrv-switch-row">
+                            <span>
+                                <span class="cfsrv-switch-title">Auto-Configure Backend Servers for IP Forwarding</span>
+                                <span class="cfsrv-switch-desc">Updates <code>server.properties</code> (<code>online-mode=false</code>) and <code>config/paper-global.yml</code> / <code>paper.yml</code> / <code>spigot.yml</code> via Wings</span>
+                            </span>
+                            <span class="cfsrv-switch">
+                                <input type="hidden" name="auto_configure_backends" value="0">
+                                <input type="checkbox" name="auto_configure_backends" value="1" checked>
                                 <span class="cfsrv-switch-slider"></span>
                             </span>
                         </label>
@@ -1428,7 +1451,15 @@
                                             @if ($proxy->enable_ping_passthrough)
                                                 <span class="cfsrv-pill cfsrv-pill--blue">Ping Passthrough</span>
                                             @endif
+                                            <span class="cfsrv-pill {{ ($proxy->forwarding_mode ?? 'modern') === 'none' ? 'cfsrv-pill--muted' : 'cfsrv-pill--ok' }}">
+                                                IP Fwd: {{ strtoupper($proxy->forwarding_mode ?? 'modern') }}
+                                            </span>
                                         </div>
+                                        @if (($proxy->forwarding_mode ?? 'modern') === 'modern' && $proxy->getForwardingSecret())
+                                            <div style="font-size:11px; color:#94a3b8; margin-top:4px;">
+                                                Secret: <code style="user-select:all;">{{ $proxy->getForwardingSecret() }}</code>
+                                            </div>
+                                        @endif
                                     </td>
                                     <td>
                                         @if (!$proxy->enabled)
@@ -1521,6 +1552,7 @@
                             <th>Velocity Key</th>
                             <th>Forced Host (SRV Address)</th>
                             <th>Private IP : Port</th>
+                            <th>IP Forwarding</th>
                             <th>Status</th>
                         </tr>
                     </thead>
@@ -1544,6 +1576,15 @@
                                 <td><span class="cfsrv-code">{{ $entry->forced_host }}</span></td>
                                 <td><span class="cfsrv-code">{{ $entry->backend_address ?: '—' }}</span></td>
                                 <td>
+                                    @if ($entry->forwarding_status)
+                                        <span style="font-size:11.5px; color:{{ $entry->forwarding_hash ? '#34d399' : '#fbbf24' }};">
+                                            {{ $entry->forwarding_status }}
+                                        </span>
+                                    @else
+                                        <span style="font-size:11.5px; color:#94a3b8;">Pending</span>
+                                    @endif
+                                </td>
+                                <td>
                                     @if ($entry->last_error)
                                         <span class="cfsrv-pill cfsrv-pill--err" title="{{ $entry->last_error }}">Error</span>
                                         <div style="font-size:11px; color:#fca5a5; margin-top:4px; max-width:220px;">
@@ -1561,7 +1602,7 @@
                             </tr>
                         @empty
                             <tr>
-                                <td colspan="6" style="text-align:center; color:#94a3b8; padding:26px;">
+                                <td colspan="7" style="text-align:center; color:#94a3b8; padding:26px;">
                                     No Velocity routes synced yet.
                                 </td>
                             </tr>

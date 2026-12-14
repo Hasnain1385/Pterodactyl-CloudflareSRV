@@ -4,6 +4,7 @@ namespace Pterodactyl\BlueprintFramework\Extensions\cloudflaresrv\Services;
 
 use Illuminate\Support\Facades\Cache;
 use Illuminate\Support\Facades\Log;
+use Illuminate\Support\Str;
 use Pterodactyl\BlueprintFramework\Extensions\cloudflaresrv\Models\CloudflareSrvEggConfig;
 use Pterodactyl\BlueprintFramework\Extensions\cloudflaresrv\Models\CloudflareSrvNodeConfig;
 use Pterodactyl\BlueprintFramework\Extensions\cloudflaresrv\Models\CloudflareSrvRecord;
@@ -22,6 +23,7 @@ class VelocitySyncService
 {
     public function __construct(
         private VelocityTomlService $toml,
+        private BackendForwardingService $backendForwarding,
     ) {
     }
 
@@ -30,7 +32,7 @@ class VelocitySyncService
      *
      * @return array{proxies: int, synced: int, unchanged: int, reloaded: int, servers_registered: int, errors: string[]}
      */
-    public function syncAllProxies(): array
+    public function syncAllProxies(bool $forceBackendCheck = false): array
     {
         $summary = [
             'proxies' => 0,
@@ -49,7 +51,7 @@ class VelocitySyncService
         foreach ($proxies as $proxy) {
             $summary['proxies']++;
             try {
-                $res = $this->syncProxy($proxy);
+                $res = $this->syncProxy($proxy, $forceBackendCheck);
                 if ($res['changed']) {
                     $summary['synced']++;
                 } else {
@@ -145,13 +147,13 @@ class VelocitySyncService
      *
      * @return array{changed: bool, reloaded: bool, reload_note: string, servers_registered: int, errors: string[]}
      */
-    public function syncProxy(CloudflareSrvVelocityProxy $proxy): array
+    public function syncProxy(CloudflareSrvVelocityProxy $proxy, bool $forceBackendCheck = false): array
     {
         if (!$proxy->enabled) {
             return $this->purgeProxy($proxy);
         }
 
-        return $this->withProxyLock($proxy->id, function () use ($proxy): array {
+        return $this->withProxyLock($proxy->id, function () use ($proxy, $forceBackendCheck): array {
             $proxy->loadMissing(['server.node', 'server.allocation']);
             $proxyServer = $proxy->server;
 
@@ -228,6 +230,7 @@ class VelocitySyncService
                 $desiredServers[$velocityKey] = $backendAddress;
                 $desiredForcedHosts[$joinHost] = [$velocityKey];
                 $activeServerRecords[(int) $server->id] = [
+                    'server' => $server,
                     'velocity_key' => $velocityKey,
                     'forced_host' => $joinHost,
                     'backend_address' => $backendAddress,
@@ -256,6 +259,24 @@ class VelocitySyncService
                 throw new RuntimeException($msg, 0, $e);
             }
 
+            $forwardingMode = strtolower(trim((string) ($proxy->forwarding_mode ?: CloudflareSrvVelocityProxy::FORWARDING_MODERN)));
+            if (!in_array($forwardingMode, [
+                CloudflareSrvVelocityProxy::FORWARDING_NONE,
+                CloudflareSrvVelocityProxy::FORWARDING_LEGACY,
+                CloudflareSrvVelocityProxy::FORWARDING_BUNGEEGUARD,
+                CloudflareSrvVelocityProxy::FORWARDING_MODERN,
+            ], true)) {
+                $forwardingMode = CloudflareSrvVelocityProxy::FORWARDING_MODERN;
+            }
+
+            $velocityOnlineMode = $this->toml->readTopLevelBoolean($currentToml, 'online-mode', false);
+            $forwardingSecret = null;
+            $secretCreated = false;
+
+            if ($forwardingMode === CloudflareSrvVelocityProxy::FORWARDING_MODERN) {
+                [$forwardingSecret, $secretCreated] = $this->ensureProxyForwardingSecret($proxy, $proxyServer, $currentToml);
+            }
+
             $patched = $this->toml->patchConfig(
                 $currentToml,
                 $desiredServers,
@@ -263,7 +284,8 @@ class VelocitySyncService
                 $staleKeys,
                 $staleHosts,
                 cleanPlaceholders: (bool) $proxy->clean_placeholders,
-                enablePingPassthrough: (bool) $proxy->enable_ping_passthrough
+                enablePingPassthrough: (bool) $proxy->enable_ping_passthrough,
+                forwardingMode: $forwardingMode
             );
 
             $reloaded = false;
@@ -279,22 +301,55 @@ class VelocitySyncService
                     $proxy->update(['last_error' => $msg]);
                     throw new RuntimeException($msg, 0, $e);
                 }
+            }
 
-                if ($proxy->auto_reload && trim((string) $proxy->reload_command) !== '') {
-                    [$reloaded, $reloadNote] = $this->tryReloadProxyServer($proxyServer, (string) $proxy->reload_command);
-                }
+            if (($patched['changed'] || $secretCreated) && $proxy->auto_reload && trim((string) $proxy->reload_command) !== '') {
+                [$reloaded, $reloadNote] = $this->tryReloadProxyServer($proxyServer, (string) $proxy->reload_command);
             }
 
             $now = now();
             $activeServerIds = array_keys($activeServerRecords);
+            $existingByServer = $existingEntries->keyBy('server_id');
+            $desiredForwardingHash = $forwardingMode === CloudflareSrvVelocityProxy::FORWARDING_NONE
+                ? 'none'
+                : hash('sha256', $forwardingMode . '|' . ($velocityOnlineMode ? '1' : '0') . '|' . ($forwardingSecret ?? ''));
 
             foreach ($activeServerRecords as $serverId => $meta) {
+                /** @var ?CloudflareSrvVelocityEntry $prevEntry */
+                $prevEntry = $existingByServer->get($serverId);
+                $forwardingHash = $prevEntry?->forwarding_hash;
+                $forwardingStatus = $prevEntry?->forwarding_status;
+
+                if ($forwardingMode === CloudflareSrvVelocityProxy::FORWARDING_NONE) {
+                    $forwardingHash = 'none';
+                    $forwardingStatus = 'Disabled';
+                } elseif (!$proxy->auto_configure_backends) {
+                    $forwardingStatus = 'Manual (' . $forwardingMode . ')';
+                } elseif ($forceBackendCheck || !$prevEntry || $prevEntry->forwarding_hash !== $desiredForwardingHash) {
+                    try {
+                        $fwdRes = $this->backendForwarding->configureServer(
+                            $meta['server'],
+                            $forwardingMode,
+                            $velocityOnlineMode,
+                            $forwardingSecret
+                        );
+                        $forwardingHash = $fwdRes['configured'] ? $desiredForwardingHash : null;
+                        $forwardingStatus = $fwdRes['status'];
+                    } catch (Throwable $e) {
+                        $forwardingHash = null;
+                        $forwardingStatus = 'Backend config error: ' . $e->getMessage();
+                        $entryErrors[] = "Server #{$serverId} forwarding: {$e->getMessage()}";
+                    }
+                }
+
                 CloudflareSrvVelocityEntry::query()->updateOrCreate(
                     ['proxy_id' => $proxy->id, 'server_id' => $serverId],
                     [
                         'velocity_key' => $meta['velocity_key'],
                         'forced_host' => $meta['forced_host'],
                         'backend_address' => $meta['backend_address'],
+                        'forwarding_hash' => $forwardingHash,
+                        'forwarding_status' => $forwardingStatus ? substr($forwardingStatus, 0, 160) : null,
                         'last_synced_at' => $now,
                         'last_error' => null,
                     ]
@@ -616,5 +671,45 @@ class VelocitySyncService
         } catch (Throwable) {
             return $callback();
         }
+    }
+
+    /**
+     * Read or generate Velocity's forwarding.secret file via Wings and cache it encrypted on the proxy model.
+     *
+     * @return array{0: string, 1: bool}
+     */
+    private function ensureProxyForwardingSecret(
+        CloudflareSrvVelocityProxy $proxy,
+        Server $proxyServer,
+        string $tomlContent
+    ): array {
+        $secretFile = ltrim($this->toml->readTopLevelString($tomlContent, 'forwarding-secret-file', 'forwarding.secret'), '/');
+        if ($secretFile === '' || str_contains($secretFile, '..')) {
+            $secretFile = 'forwarding.secret';
+        }
+
+        /** @var DaemonFileRepository $fileRepo */
+        $fileRepo = app(DaemonFileRepository::class);
+
+        $secret = '';
+        try {
+            $secret = trim($fileRepo->setServer($proxyServer)->getContent($secretFile));
+        } catch (Throwable) {
+            $secret = '';
+        }
+
+        $created = false;
+        if ($secret === '') {
+            $secret = $proxy->getForwardingSecret() ?: Str::random(16);
+            $fileRepo->setServer($proxyServer)->putContent($secretFile, $secret . "\n");
+            $created = true;
+        }
+
+        if ($proxy->getForwardingSecret() !== $secret) {
+            $proxy->setForwardingSecret($secret);
+            $proxy->save();
+        }
+
+        return [$secret, $created];
     }
 }

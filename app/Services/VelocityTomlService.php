@@ -24,7 +24,8 @@ class VelocityTomlService
         array $staleServerKeys = [],
         array $staleForcedHosts = [],
         bool $cleanPlaceholders = false,
-        bool $enablePingPassthrough = false
+        bool $enablePingPassthrough = false,
+        ?string $forwardingMode = null
     ): array {
         $eol = str_contains($tomlContent, "\r\n") ? "\r\n" : "\n";
         $normalized = str_replace(["\r\n", "\r"], "\n", $tomlContent);
@@ -52,6 +53,11 @@ class VelocityTomlService
             $lines = $this->enablePingPassthroughConfig($lines);
         }
 
+        if ($forwardingMode !== null && trim($forwardingMode) !== '') {
+            $modeVal = strtolower(trim($forwardingMode)) === 'none' ? 'NONE' : strtolower(trim($forwardingMode));
+            $lines = $this->setTopLevelStringKey($lines, 'player-info-forwarding-mode', $modeVal);
+        }
+
         $updated = implode($eol, $lines);
         if ($updated !== '' && !str_ends_with($updated, $eol)) {
             $updated .= $eol;
@@ -61,6 +67,41 @@ class VelocityTomlService
             'changed' => $updated !== $tomlContent,
             'content' => $updated,
         ];
+    }
+
+    public function readTopLevelBoolean(string $tomlContent, string $key, bool $default = false): bool
+    {
+        $raw = $this->readTopLevelRawValue($tomlContent, $key);
+        if ($raw === null) {
+            return $default;
+        }
+
+        $lower = strtolower(trim($raw));
+        if ($lower === 'true') {
+            return true;
+        }
+        if ($lower === 'false') {
+            return false;
+        }
+
+        return $default;
+    }
+
+    public function readTopLevelString(string $tomlContent, string $key, string $default = ''): string
+    {
+        $raw = $this->readTopLevelRawValue($tomlContent, $key);
+        if ($raw === null) {
+            return $default;
+        }
+
+        $trimmed = trim($raw);
+        if ((str_starts_with($trimmed, '"') && str_ends_with($trimmed, '"'))
+            || (str_starts_with($trimmed, "'") && str_ends_with($trimmed, "'"))
+        ) {
+            return stripcslashes(substr($trimmed, 1, -1));
+        }
+
+        return $trimmed !== '' ? $trimmed : $default;
     }
 
     /**
@@ -596,5 +637,81 @@ class VelocityTomlService
         }
 
         return $lines;
+    }
+
+    private function readTopLevelRawValue(string $tomlContent, string $targetKey): ?string
+    {
+        $normalized = str_replace(["\r\n", "\r"], "\n", $tomlContent);
+        $lines = $normalized === '' ? [] : explode("\n", $normalized);
+        $targetLower = strtolower($targetKey);
+
+        foreach ($lines as $line) {
+            if ($this->parseSectionHeader($line) !== null) {
+                break;
+            }
+
+            $key = $this->extractAssignmentKey($line);
+            if ($key === null || strtolower($key) !== $targetLower) {
+                continue;
+            }
+
+            $clean = $this->stripInlineComment($line);
+            $eqPos = strpos($clean, '=');
+            if ($eqPos === false) {
+                return null;
+            }
+
+            return trim(substr($clean, $eqPos + 1));
+        }
+
+        return null;
+    }
+
+    /**
+     * Set or update a top-level string key (before the first [section]).
+     *
+     * @param  string[]  $lines
+     * @return string[]
+     */
+    private function setTopLevelStringKey(array $lines, string $targetKey, string $value): array
+    {
+        $targetLower = strtolower($targetKey);
+        $firstSectionIdx = null;
+
+        foreach ($lines as $idx => $line) {
+            if ($this->parseSectionHeader($line) !== null) {
+                $firstSectionIdx = $idx;
+                break;
+            }
+
+            $key = $this->extractAssignmentKey($line);
+            if ($key !== null && strtolower($key) === $targetLower) {
+                $clean = $this->stripInlineComment($line);
+                $eqPos = strpos($clean, '=');
+                $currentRaw = $eqPos !== false ? trim(substr($clean, $eqPos + 1)) : '';
+                $currentUnquoted = trim($currentRaw, "\"' ");
+                if (strcasecmp($currentUnquoted, $value) === 0) {
+                    return $lines;
+                }
+
+                $escaped = $this->escapeTomlString($value);
+                $lines[$idx] = "{$targetKey} = \"{$escaped}\"";
+
+                return $lines;
+            }
+        }
+
+        $newLine = $targetKey . ' = "' . $this->escapeTomlString($value) . '"';
+        if ($firstSectionIdx === null) {
+            $lines[] = $newLine;
+
+            return $lines;
+        }
+
+        return array_merge(
+            array_slice($lines, 0, $firstSectionIdx),
+            [$newLine, ''],
+            array_slice($lines, $firstSectionIdx)
+        );
     }
 }

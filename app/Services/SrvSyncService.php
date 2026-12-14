@@ -24,6 +24,9 @@ class SrvSyncService
     /** @var array<int, string> */
     private array $nodePublicTargetCache = [];
 
+    /** @var array<int, string> */
+    private array $proxyWildcardCache = [];
+
     private bool $deferVelocitySync = false;
 
     public function __construct(
@@ -54,6 +57,7 @@ class SrvSyncService
 
         $this->zoneSrvCache = [];
         $this->nodePublicTargetCache = [];
+        $this->proxyWildcardCache = [];
         $this->deferVelocitySync = true;
 
         try {
@@ -147,10 +151,11 @@ class SrvSyncService
 
         [$service, $protocol] = $serviceProto;
         $domain = $this->normalizeDomain((string) $setting->base_domain);
-        [$target, $port] = $this->resolveTargetAndPort($server, $setting);
+        $routingProxy = $this->findRoutingProxyForServer($server);
+        [$directTarget, $port, $isProxyRouted] = $this->resolveEndpointForServer($server, $setting, $routingProxy);
 
-        if ($target === null || $port <= 0) {
-            $message = $target === null
+        if ($directTarget === null || $port <= 0) {
+            $message = $directTarget === null
                 ? 'No valid hostname target could be resolved (set node Public IP, target override, node FQDN, allocation alias, or global target).'
                 : 'Server has no primary allocation port.';
 
@@ -162,11 +167,16 @@ class SrvSyncService
         }
 
         $adoptUnmanaged = $forceAdopt || (bool) $setting->adopt_unmanaged;
-        $subdomain = $this->determineDesiredSubdomain($server, $setting, $existing, $domain, $service, $protocol, $target, $port, $adoptUnmanaged);
+        $subdomain = $this->determineDesiredSubdomain($server, $setting, $existing, $domain, $service, $protocol, $directTarget, $port, $adoptUnmanaged);
         $joinHost = "{$subdomain}.{$domain}";
+        $target = $isProxyRouted ? $joinHost : $directTarget;
         $fqdn = "{$service}.{$protocol}.{$joinHost}";
         $priority = (int) $setting->default_priority;
         $weight = (int) $setting->default_weight;
+
+        if ($isProxyRouted && $routingProxy) {
+            $this->ensureProxyWildcardRecord($routingProxy, $directTarget, $setting, $adoptUnmanaged);
+        }
 
         // Fast path: nothing changed locally and we already have a synced CF record ID.
         if (
@@ -232,13 +242,19 @@ class SrvSyncService
         $domain = $this->normalizeDomain((string) $setting->base_domain);
         $subdomain = $this->validateCustomSubdomain($rawSubdomain, $setting, $domain, $service, $protocol, $server->id);
 
-        [$target, $port] = $this->resolveTargetAndPort($server, $setting);
-        if ($target === null || $port <= 0) {
+        $routingProxy = $this->findRoutingProxyForServer($server);
+        [$directTarget, $port, $isProxyRouted] = $this->resolveEndpointForServer($server, $setting, $routingProxy);
+        if ($directTarget === null || $port <= 0) {
             throw new RuntimeException('Server allocation or target hostname is missing.');
         }
 
         $joinHost = "{$subdomain}.{$domain}";
+        $target = $isProxyRouted ? $joinHost : $directTarget;
         $fqdn = "{$service}.{$protocol}.{$joinHost}";
+
+        if ($isProxyRouted && $routingProxy) {
+            $this->ensureProxyWildcardRecord($routingProxy, $directTarget, $setting, (bool) $setting->adopt_unmanaged);
+        }
         $existing = CloudflareSrvRecord::query()->where('server_id', $server->id)->first();
 
         // Check Cloudflare directly so we never hijack an unmanaged manual DNS record.
@@ -291,9 +307,10 @@ class SrvSyncService
         $domain = $this->normalizeDomain((string) $setting->base_domain);
         $existing = CloudflareSrvRecord::query()->where('server_id', $server->id)->first();
 
-        [$target, $port] = $this->resolveTargetAndPort($server, $setting);
+        $routingProxy = $this->findRoutingProxyForServer($server);
+        [$directTarget, $port, $isProxyRouted] = $this->resolveEndpointForServer($server, $setting, $routingProxy);
 
-        if ($target === null || $port <= 0) {
+        if ($directTarget === null || $port <= 0) {
             throw new RuntimeException('Server allocation or target hostname is missing.');
         }
 
@@ -305,12 +322,17 @@ class SrvSyncService
             $service,
             $protocol,
             checkCloudflare: !$adoptUnmanaged,
-            target: $target,
+            target: $directTarget,
             port: $port
         );
 
         $joinHost = "{$subdomain}.{$domain}";
+        $target = $isProxyRouted ? $joinHost : $directTarget;
         $fqdn = "{$service}.{$protocol}.{$joinHost}";
+
+        if ($isProxyRouted && $routingProxy) {
+            $this->ensureProxyWildcardRecord($routingProxy, $directTarget, $setting, $adoptUnmanaged);
+        }
 
         $this->pushToCloudflare(
             server: $server,
@@ -423,6 +445,39 @@ class SrvSyncService
     }
 
     /**
+     * Resolve [targetOrRawIpForWildcard, port, isProxyRouted].
+     *
+     * @return array{0: ?string, 1: int, 2: bool}
+     */
+    private function resolveEndpointForServer(
+        Server $server,
+        CloudflareSrvSetting $setting,
+        ?CloudflareSrvVelocityProxy $routingProxy
+    ): array {
+        if ($routingProxy && $routingProxy->server) {
+            $routingProxy->server->loadMissing(['allocation', 'node']);
+            $proxyPort = (int) ($routingProxy->server->allocation?->port ?? 0);
+            $proxyNodeCfg = CloudflareSrvNodeConfig::query()->where('node_id', $routingProxy->server->node_id)->first();
+            $rawPublicIp = trim((string) ($proxyNodeCfg?->public_ip ?? ''));
+
+            if ($rawPublicIp !== '' && filter_var($rawPublicIp, FILTER_VALIDATE_IP) !== false && $proxyPort > 0) {
+                return [$rawPublicIp, $proxyPort, true];
+            }
+
+            $proxyTarget = $this->resolveNodeDirectTarget($routingProxy->server, $setting);
+            if ($proxyTarget !== null && $proxyPort > 0) {
+                return [$proxyTarget, $proxyPort, true];
+            }
+        }
+
+        return [
+            $this->resolveNodeDirectTarget($server, $setting),
+            (int) ($server->allocation?->port ?? 0),
+            false,
+        ];
+    }
+
+    /**
      * Resolve the SRV [target, port] pair, pointing to the single configured node public target
      * (either the Velocity proxy's node target+port when proxy DNS routing is enabled, or the server's own node target+port).
      *
@@ -431,19 +486,136 @@ class SrvSyncService
     public function resolveTargetAndPort(Server $server, CloudflareSrvSetting $setting): array
     {
         $routingProxy = $this->findRoutingProxyForServer($server);
-        if ($routingProxy && $routingProxy->server) {
-            $routingProxy->server->loadMissing(['allocation', 'node']);
-            $proxyTarget = $this->resolveNodeDirectTarget($routingProxy->server, $setting);
-            $proxyPort = (int) ($routingProxy->server->allocation?->port ?? 0);
-            if ($proxyTarget !== null && $proxyPort > 0) {
-                return [$proxyTarget, $proxyPort];
+        [$target, $port] = $this->resolveEndpointForServer($server, $setting, $routingProxy);
+
+        return [$target, $port];
+    }
+
+    /**
+     * Ensure one shared wildcard DNS record (*.base_domain) exists for Velocity forced-hosts,
+     * so every client needs only a single SRV record pointing to <subdomain>.<base_domain>.
+     */
+    private function ensureProxyWildcardRecord(
+        CloudflareSrvVelocityProxy $proxy,
+        string $wildcardTarget,
+        CloudflareSrvSetting $setting,
+        bool $adoptUnmanaged
+    ): void {
+        if (isset($this->proxyWildcardCache[$proxy->id]) && strcasecmp($this->proxyWildcardCache[$proxy->id], $wildcardTarget) === 0) {
+            return;
+        }
+
+        $apiToken = (string) $setting->getApiToken();
+        $zoneId = (string) $setting->zone_id;
+        $domain = $this->normalizeDomain((string) $setting->base_domain);
+        if ($apiToken === '' || $zoneId === '' || $domain === '') {
+            return;
+        }
+
+        $wildcardFqdn = "*.{$domain}";
+        $type = filter_var($wildcardTarget, FILTER_VALIDATE_IP, FILTER_FLAG_IPV6) !== false
+            ? 'AAAA'
+            : (filter_var($wildcardTarget, FILTER_VALIDATE_IP) !== false ? 'A' : 'CNAME');
+        $ttl = max(60, (int) $setting->ttl);
+
+        $recordId = trim((string) ($proxy->wildcard_dns_record_id ?? ''));
+        if ($recordId !== '' && strcasecmp((string) $proxy->wildcard_dns_target, $wildcardTarget) === 0) {
+            // Fast path when already tracked and target didn't change; verify once per reconcileAll via proxyWildcardCache.
+            $remote = $this->cloudflare->getRecord($apiToken, $zoneId, $recordId);
+            if ($remote !== null && strtoupper((string) ($remote['type'] ?? '')) === $type) {
+                $sameName = strcasecmp((string) ($remote['name'] ?? ''), $wildcardFqdn) === 0;
+                $sameContent = strcasecmp(rtrim((string) ($remote['content'] ?? ''), '.'), rtrim($wildcardTarget, '.')) === 0;
+                $unproxied = ($remote['proxied'] ?? false) === false;
+                if ($sameName && $sameContent && $unproxied) {
+                    $this->proxyWildcardCache[$proxy->id] = $wildcardTarget;
+
+                    return;
+                }
+
+                $updated = $this->cloudflare->updateAddressRecord($apiToken, $zoneId, $recordId, $type, $wildcardFqdn, $wildcardTarget, $ttl, false);
+                if ($updated !== null) {
+                    $this->proxyWildcardCache[$proxy->id] = $wildcardTarget;
+
+                    return;
+                }
+            }
+        } elseif ($recordId !== '') {
+            try {
+                $this->cloudflare->deleteRecord($apiToken, $zoneId, $recordId);
+            } catch (Throwable) {
+                // Best-effort cleanup if target/type changed.
             }
         }
 
-        return [
-            $this->resolveNodeDirectTarget($server, $setting),
-            (int) ($server->allocation?->port ?? 0),
-        ];
+        $matches = $this->cloudflare->findAddressRecords($apiToken, $zoneId, $type, $wildcardFqdn);
+        foreach ($matches as $match) {
+            $matchedId = (string) ($match['id'] ?? '');
+            if ($matchedId === '') {
+                continue;
+            }
+
+            $sameContent = strcasecmp(rtrim((string) ($match['content'] ?? ''), '.'), rtrim($wildcardTarget, '.')) === 0;
+            $unproxied = ($match['proxied'] ?? false) === false;
+            if (!$sameContent || !$unproxied) {
+                if (!$adoptUnmanaged) {
+                    throw new RuntimeException(
+                        "An unmanaged wildcard {$type} record ({$wildcardFqdn}) already exists in Cloudflare. Enable 'Adopt Unmanaged Records' or point it to {$wildcardTarget}."
+                    );
+                }
+                $this->cloudflare->updateAddressRecord($apiToken, $zoneId, $matchedId, $type, $wildcardFqdn, $wildcardTarget, $ttl, false);
+            }
+
+            $proxy->update([
+                'wildcard_dns_record_id' => $matchedId,
+                'wildcard_dns_target' => $wildcardTarget,
+            ]);
+            $this->proxyWildcardCache[$proxy->id] = $wildcardTarget;
+
+            return;
+        }
+
+        $created = $this->cloudflare->createAddressRecord($apiToken, $zoneId, $type, $wildcardFqdn, $wildcardTarget, $ttl, false);
+        $createdId = (string) ($created['id'] ?? '');
+        if ($createdId !== '') {
+            $proxy->update([
+                'wildcard_dns_record_id' => $createdId,
+                'wildcard_dns_target' => $wildcardTarget,
+            ]);
+            $this->proxyWildcardCache[$proxy->id] = $wildcardTarget;
+        }
+    }
+
+    /**
+     * Delete the shared wildcard DNS record managed for a Velocity proxy when proxy routing is disabled or deleted.
+     */
+    public function cleanupProxyWildcardDnsRecord(CloudflareSrvVelocityProxy $proxy, ?CloudflareSrvSetting $setting = null): void
+    {
+        $setting ??= CloudflareSrvSetting::current();
+        $recordId = trim((string) ($proxy->wildcard_dns_record_id ?? ''));
+        if ($recordId === '') {
+            return;
+        }
+
+        $apiToken = $setting->getApiToken();
+        $zoneId = (string) ($setting->zone_id ?? '');
+
+        if (!empty($apiToken) && $zoneId !== '') {
+            try {
+                $this->cloudflare->deleteRecord($apiToken, $zoneId, $recordId);
+            } catch (Throwable $e) {
+                Log::warning('[CloudflareSRV] Failed to delete proxy wildcard DNS record.', [
+                    'proxy_id' => $proxy->id,
+                    'record_id' => $recordId,
+                    'error' => $e->getMessage(),
+                ]);
+            }
+        }
+
+        $proxy->update([
+            'wildcard_dns_record_id' => null,
+            'wildcard_dns_target' => null,
+        ]);
+        unset($this->proxyWildcardCache[$proxy->id]);
     }
 
     /**
